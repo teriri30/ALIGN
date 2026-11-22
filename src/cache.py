@@ -10,6 +10,7 @@ from dataclasses import fields, is_dataclass
 from typing import Optional, Tuple, Dict, Any
 import numpy as np
 from runtime_paths import cache_dir
+from harvester_presets import machine_for_strategy
 
 # DECISION-002/018: cached project evidence is user data, not an install file.
 CACHE_ROOT = str(cache_dir())
@@ -926,6 +927,9 @@ def _build_project_state_payload(
             getattr(state, "centerline_selection_report", None)
             or getattr(state, "work_band_selection_report", {})
             or {}
+        ),
+        "harvester_preset": getattr(state, "machine_preset", None) or machine_for_strategy(
+            getattr(state, "turn_strategy", None)
         ),
         "harvester_params": _jsonable(getattr(state, "harvester_params", {})),
         "harvester_param_sources": _jsonable(

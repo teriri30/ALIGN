@@ -138,6 +138,7 @@ def git_revision(root: os.PathLike | str) -> str:
             text=True,
             timeout=3,
             check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return result.stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -153,6 +154,7 @@ def git_is_dirty(root: os.PathLike | str) -> bool | None:
             text=True,
             timeout=3,
             check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return bool(result.stdout.strip())
     except (OSError, subprocess.SubprocessError):

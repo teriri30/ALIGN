@@ -129,6 +129,11 @@ DECISION_ANCHORS = {
         "src/pyside6_app/panels.py",
         "tests/test_route_edit_pyside.py",
     ),
+    "DECISION-075": (
+        "docs/DECISIONS.md",
+        "src/xingguang_export.py",
+        "tests/test_xingguang_export.py",
+    ),
 }
 
 

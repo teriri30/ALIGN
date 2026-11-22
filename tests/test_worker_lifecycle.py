@@ -2,6 +2,8 @@ import os
 import hashlib
 from types import SimpleNamespace
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("ALIGN_DISABLE_AUTO_START", "1")
 
@@ -379,6 +381,29 @@ def test_path_risk_notification_is_non_modal_and_keeps_event_loop_responsive(mon
     assert modal_calls == []
     assert timer_fired == [True]
     assert "指标已更新" in window.lbl_status.text()
+    window.close()
+
+
+@pytest.mark.parametrize("callback, payload", [
+    ("_on_worker_error", "unexpected worker error"),
+    ("_on_pipeline_error", "unexpected pipeline error"),
+    ("_apply_mask_process_result", None),
+])
+def test_background_failures_are_reported_without_modal_windows(monkeypatch, callback, payload):
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    messages = []
+    modal_calls = []
+    monkeypatch.setattr(window.log_panel, "error", messages.append)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: modal_calls.append(args))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: modal_calls.append(args))
+
+    getattr(window, callback)(payload)
+    app.processEvents()
+
+    assert not modal_calls
+    assert "失败" in window.lbl_status.text()
+    assert messages
     window.close()
 
 

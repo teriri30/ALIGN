@@ -43,6 +43,7 @@
 
 ## 农机参数来源记录
 
+- 桌面用户配置的 `harvester_presets` 分别保存 `scau`、`xingguang` 的 `params` 和 `sources`。项目缓存与导出清单记录所用机具 `harvester_preset`。未配置的自研机预设复制系统当前尺寸，来源记为 `preset_reference`，按未实测处理。
 - `planning_factors.harvester` 保存本次路径实际使用的数值；`planning_factors.harvester_param_sources` 逐字段保存来源，至少区分 `default`、`recommended`、`user_entered`、`user_measured` 和 `legacy_unverified`。
 - `default`、`recommended`、`user_entered` 和 `legacy_unverified` 只能按原来源记录，不能被静默写成实测值。`field_trial`/`machine_candidate` 缺少完整 `user_measured` 来源时，路径结果必须明确 `machine_executable=false`；研究导出可以写出文件，但不得伪装成机器就绪结果。
 - UI 必须列出仍未完成实测来源的具体参数；来源元数据与农机数值一同进入项目缓存、路径 provenance 和导出 manifest。
@@ -177,6 +178,14 @@
 - 终端导入回读、实际轨迹、执行时长、人工接管或中断、异常位置和作业后碾压调查必须作为外场记录另行保存，并与对应生育期、源影像、模型、中心线选择和路径 manifest 关联。
 - 软件理论足迹与实际碾压调查必须分别保存和统计；没有田间记录时不得把理论几何指标改写为实测结果。
 
+## 星光作业路线 JSON V1.0
+
+- 规划前选择 `xingguang_waypoints`。作业线保留实际端点和折点，移除同一直线上的自动采样点。相邻作业线由端点直连。画布、模拟与导出沿同一航点序列运行，模拟在航点处原地旋转。切换模式清除当前成果并要求重新规划。
+- `XINGGUANG_JSON_V1` 为 DECISION-075 定义的终端协议。单个 UTF-8 无 BOM 文件仅含 `points`，元素为 `[经度, 纬度]`，WGS84 普通十进制数值统一保留 10 位小数，按行驶顺序排列。文件名使用汉字、字母、数字、下划线或连字符。
+- 单文件 2–1000 点，最大 1 MB（1,000,000 字节）。对最终序列化点列检查重复坐标、严格大于 1 米的点距及中国境内坐标范围。超限时按地块拆分、分别导出。折点处由终端转向。连续段断开、转弯曲线或无法表示的控制动作须先调整路线。
+- 保存目录只能有一份路线 JSON，已有其他 JSON 时提示选择独立目录。`.align-audit/` 保留校验清单和路线 SHA-256，不随路线交给终端解析。
+- 不使用规划器为编号 TXT 自动追加的终点延伸。保存前显示实际文件的首末坐标和路线取点基准，由操作人员核对作业起止点、各转向点及终端约定参考点。长线段按实际作业长度检查，协议未规定最大点距。速度、农具动作、幅宽等由终端侧配置，协议版本及变更由双方书面确认。清单记录 `preview_only=true` 和当前几何证据，终端导入和行驶按协议第 1.3 节实地核验。
+
 ## `$PATH` 路径契约
 
 - 每个路径点当前写为 `$PATH,route_id,index,total,lat,lon,offset_x,offset_y,status*`。
@@ -207,7 +216,7 @@
 - 兼容测试投影不解释内部 `turn_reverse`/`turn_aux` 的车辆控制语义；所有 `work` 段压缩为本段两端点，普通非 `work` 连续段压缩为相邻主作业线端点之间的一条直线并输出状态 `0`。仅当 `turn_reverse` 的起终点精确对应上一条作业线的终点和起点时，保留这条已收割行折返边及后续同田头转场边两个状态 `0` 线段。这只改变兼容测试副本，不改变内部路径，也不把该副本宣称为机器执行就绪。
 - 该变体的最后一列语义来自目标终端样例，尚未由终端实机确认；在 `terminal_protocol_validated` 为 `true` 前，manifest 的 `machine_executable` 必须保持 `false`。
 - 界面的“农机兼容测试文件”允许在参数来源、机器就绪和终端协议尚未完成时生成测试文本，但 manifest 必须标记 `preview_only=true`、`machine_executable=false` 和 `COMPATIBILITY_TEST_ONLY_MANUAL_REVIEW`；这不是正式田间试验导出。
-- 兼容 TXT 导出完成前必须回读全部分卷，验证 `output_file_integrity`、`points_per_file`、连续索引、每卷 `total`、固定记录状态码和 `$INFM`。画布切换到“TXT 路径”时再次按 manifest 校验；文件被替换、截断或与清单错配时，清除旧 TXT 预览并要求重新导出。
+- 兼容 TXT 导出完成前必须回读全部分卷，核验无 BOM、LF、记录结构、固定路线编号和状态码、连续索引、本卷总数及 50 点上限、各 8 位 WGS84 纬经度、有限十进制偏移量、固定 `$INFM` 和每卷哈希。画布切换到“TXT 路径”时再次按 manifest 校验。以上约束适用于 ALIGN 当前兼容变体，其他华南农大终端及固件的协议需按对应资料和实机确认。
 ## 分段足迹和田头转弯指标
 
 - `segment_metrics` 与 `turn_segment_metrics` 来自同一 `plan_pose` 采样和 `planar_rigid_footprint_v2` 有向左右履带矩形；每段至少记录 `segment_type`、`length_m`、独占 `track_swept_area_m2`、主体/田头/不确定区/禁行区重叠面积、田界越界面积与 `agronomic_damage_cost_m2`。

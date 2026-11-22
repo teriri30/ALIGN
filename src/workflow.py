@@ -11,6 +11,7 @@ from state import AppState, AutoPathSegment
 from geo import GeoUtils
 from path_pose import build_polyline_metric, pose_at_distance
 from utils import get_chinese_font
+from xingguang_export import XINGGUANG_WAYPOINT_MODE
 
 
 class WorkflowUpdater:
@@ -99,6 +100,7 @@ class AnimationEngine:
     ENTRY_SPEED_MPS = 0.8      # 进场/离场速度
     # 路径点间距：每隔多少米插一个点（决定路径平滑度）
     PATH_RES_M = 0.3           # 每0.3米一个点
+    WAYPOINT_PREVIEW_YAW_RATE_RAD_S = math.pi
 
     def max_speed_multiplier(self) -> float:
         return max(
@@ -118,6 +120,8 @@ class AnimationEngine:
         self._seg_dists: List[float] = []
         self._cum_dists: List[float] = [0.0]
         self._pose_segments: List[dict] = []
+        self._waypoint_mode = False
+        self._waypoint_pivot = None
 
     def _pixel_distance_m(self, p1, p2) -> float:
         """Return a finite distance in metres, falling back to pixel Euclidean distance."""
@@ -135,6 +139,8 @@ class AnimationEngine:
         动画坐标与导出坐标保持一致。
         路径点之间的实际地理距离存入 _seg_dists 供 advance() 使用。
         """
+        self._waypoint_mode = self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE
+        self._waypoint_pivot = None
         pts, types, statuses = [], [], []
         for seg in path_segments:
             for p in seg.points:
@@ -277,6 +283,8 @@ class AnimationEngine:
 
         # 本帧前进的真实距离（米）
         advance_m = effective_speed * dt
+        if self._waypoint_mode:
+            return self._advance_waypoint_preview(dt, advance_m)
 
         # 首帧诊断日志
         if not hasattr(self, '_diag_logged'):
@@ -319,6 +327,33 @@ class AnimationEngine:
         s.need_redraw = True
         return True
 
+    def _waypoint_heading(self, edge_index):
+        first, second = self.state.anim_all_pts[edge_index:edge_index + 2]
+        return math.atan2(second[1] - first[1], second[0] - first[0])
+
+    def _advance_waypoint_preview(self, elapsed, advance_m):
+        """DECISION-012/075: the preview stops translating while heading changes."""
+        state = self.state
+        if self._waypoint_pivot is not None:
+            heading, sweep, progress = self._waypoint_pivot
+            progress += elapsed * state.anim_speed * self.WAYPOINT_PREVIEW_YAW_RATE_RAD_S
+            self._waypoint_pivot = None if progress >= abs(sweep) else (heading, sweep, progress)
+        elif state.anim_frame < len(self._seg_dists):
+            distance = self._seg_dists[state.anim_frame]
+            if state.anim_frac + advance_m < distance:
+                state.anim_frac += advance_m
+            else:
+                previous_edge = state.anim_frame
+                state.anim_frame += 1
+                state.anim_frac = 0.0
+                if state.anim_frame < len(self._seg_dists):
+                    heading = self._waypoint_heading(previous_edge)
+                    sweep = self._wrap_angle(self._waypoint_heading(state.anim_frame) - heading)
+                    if abs(sweep) > 1e-6:
+                        self._waypoint_pivot = (heading, sweep, 0.0)
+        state.need_redraw = True
+        return state.anim_frame < len(self._seg_dists)
+
     def toggle_pause(self):
         self.state.anim_paused = not self.state.anim_paused
         self.state.need_redraw = True
@@ -342,6 +377,7 @@ class AnimationEngine:
         s = self.state
         if not s.anim_all_pts:
             return
+        self._waypoint_pivot = None
         ratio = max(0.0, min(1.0, float(ratio)))
         total_m = float(self._cum_dists[-1]) if self._cum_dists else 0.0
         if ratio >= 1.0:
@@ -476,6 +512,21 @@ class AnimationEngine:
         )
         total_m = self._cum_dists[-1] if self._cum_dists else 0.0
         absolute_m = max(0.0, min(absolute_m, total_m))
+        if self._waypoint_mode and self._seg_dists:
+            heading = self._waypoint_heading(min(idx, len(self._seg_dists) - 1))
+            track_speed = self._current_speed_mps(idx)
+            radius = float("inf")
+            if self._waypoint_pivot is not None:
+                start_heading, sweep, progress = self._waypoint_pivot
+                heading = self._wrap_angle(start_heading + math.copysign(progress, sweep))
+                track_speed = 0.0
+                radius = 0.0
+            s.anim_heading_rad = heading
+            s.anim_curvature_1pm = 0.0
+            s.anim_track_left_mps = track_speed
+            s.anim_track_right_mps = track_speed
+            s.anim_turn_radius_m = radius
+            return self._sample_path_at(absolute_m), heading
         pose_segment, local_m = self._pose_segment_at(absolute_m)
         if pose_segment is None:
             return self._sample_path_at(absolute_m), s.anim_heading_rad

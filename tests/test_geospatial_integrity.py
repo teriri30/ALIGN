@@ -81,6 +81,7 @@ def _window_with_path():
         "route_order": "contour",
         "service_point_mode": "reference_only",
         "include_route_finish_extension": True,
+        "headland_turn_extension_m": float(window.cfg.HEADLAND_TURN_EXTENSION_M),
         "forbidden_mask_confirmed": False,
     })
     path_inputs = {

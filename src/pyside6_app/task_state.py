@@ -39,7 +39,7 @@ TASK_LABELS: Dict[str, str] = {
     "unload": "卸粮点",
     "plan": "路径规划",
     "simulate": "模拟演示",
-    "export": "TXT路径导出",
+    "export": "导出作业路线",
 }
 
 TASK_DESCRIPTIONS: Dict[str, str] = {
@@ -334,7 +334,10 @@ def derive_task_statuses(state: Any, has_image: bool = False) -> Dict[str, TaskS
             # looking like unfulfilled required work.
             statuses["exit"] = TaskStatus(
                 "done",
-                "已设置" if exit_point else "未设置（自动延伸）",
+                "已设置" if exit_point else (
+                    "未设置（最后一个航点）" if getattr(state, "turn_strategy", "") == "xingguang_waypoints"
+                    else "未设置（自动延伸）"
+                ),
                 action="调整" if exit_point else "布设", optional=True,
             )
             # Unset optional points are a valid final state ("skipped"), not an

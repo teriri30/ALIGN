@@ -243,6 +243,8 @@ class AppState:
         # Legacy caches could contain a wheel-mutated strategy without any
         # explicit operator action. Only a popup/button selection sets this.
         self.turn_strategy_user_selected: bool = False
+        # DECISION-076: 当前机具预设键（注册表解析以 MainWindow 配置为准）。
+        self.machine_preset: str = "scau"
         self.turn_dropdown_open: bool = False
         self.turn_dropdown_rect = None
         self.turn_dropdown_items: List[Dict] = [
@@ -316,6 +318,7 @@ class AppState:
             "smooth_original_mask", "smoothed_result", "_show_original",
             "band_list", "corridors", "harvester_params", "harvester_param_sources",
             "turn_strategy", "turn_strategy_user_selected",
+            "machine_preset",
             "harvester_params_confirmed",
             "entry_point", "exit_point", "unload_points", "unload_point",
             "entry_point_locked", "exit_point_locked", "unload_point_locked",

@@ -303,7 +303,7 @@ def main(argv=None) -> int:
         if not lines:
             return run.fail("起点", "没有可用作业线端点，无法确定起点")
         # 与界面 _suggest_service_points 相同的规则：取第一条线起点并沿
-        # 反方向外延 1 m 作为进场点。
+        # 反方向外延 1.5 m 作为进场点（须严格大于星光协议 1 m 最小点距）。
         first = lines[0]
         entry = np.asarray(first[0], dtype=np.float64)
         nxt = np.asarray(first[1], dtype=np.float64)
@@ -311,7 +311,7 @@ def main(argv=None) -> int:
         direction = entry - nxt
         norm = float(np.linalg.norm(direction))
         if norm > 1e-9:
-            entry = entry + direction / norm * max(1.0, ppm)
+            entry = entry + direction / norm * max(1.0, 1.5 * ppm)
         state.safe_update(entry_point=(float(entry[0]), float(entry[1])),
                           entry_point_locked=True,
                           harvester_params_confirmed=True)

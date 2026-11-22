@@ -64,7 +64,7 @@ def test_path_format_preserves_turn_segment_status(tmp_path):
     )
 
     first_record = output.read_text(encoding="utf-8").splitlines()[0]
-    assert first_record.startswith("$PATH,0,0,1,30.00000000,120.00000000,")
+    assert first_record.startswith("$PATH,0,0,1,30.0000000000,120.0000000000,")
     assert first_record.endswith(",0*")
 
 

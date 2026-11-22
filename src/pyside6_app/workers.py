@@ -698,9 +698,15 @@ class CacheRestoreWorker(QObject):
             # 相信标记，就会出现"画布上还画着作业线，任务清单却退回作物识别"的错位
             # （用户 2026-10-23 反馈）。有产物就先把标记扶回来，交给下面的 provenance
             # 逐级校验决定是否真的可用。
-            probe_mask, probe_ox, probe_oy = (
-                load_mask(self.path, "") if saved.get("inference_provenance") else (None, 0, 0)
-            )
+            try:
+                probe_mask, probe_ox, probe_oy = (
+                    load_mask(self.path, "")
+                    if saved.get("inference_provenance")
+                    else (None, 0, 0)
+                )
+            except Exception as exc:
+                probe_mask, probe_ox, probe_oy = None, 0, 0
+                reasons.append(f"AI 掩膜缓存读取失败，已停止恢复该阶段: {exc}")
             if probe_mask is not None and not saved.get("inference_done"):
                 saved["inference_done"] = True
                 reasons.append("检测到 AI 掩膜产物，已按产物恢复识别状态")
@@ -761,11 +767,15 @@ class CacheRestoreWorker(QObject):
                 raw_mask = None
 
             self.progress.emit(65, "正在读取掩膜处理缓存...")
-            processed_mask, proc_ox, proc_oy, processed_layers = (
-                load_mask_bundle(self.path, "_processed")
-                if inference_valid and saved.get("mask_processed")
-                else (None, 0, 0, {})
-            )
+            try:
+                processed_mask, proc_ox, proc_oy, processed_layers = (
+                    load_mask_bundle(self.path, "_processed")
+                    if inference_valid and saved.get("mask_processed")
+                    else (None, 0, 0, {})
+                )
+            except Exception as exc:
+                processed_mask, proc_ox, proc_oy, processed_layers = None, 0, 0, {}
+                reasons.append(f"掩膜处理缓存读取失败，已停止恢复该阶段: {exc}")
             processed_cache_valid = False
             mask_record = saved.get("mask_provenance") or {}
             try:
@@ -1316,7 +1326,10 @@ class PlanWorker(QObject):
             # Keep the planning mask empty when no four-row band was accepted;
             # the processed mask is not a valid substitute for work-line
             # evidence (it includes narrow two-row bands/headland crop).
-            planning_mask = build_band_mask(processed_mask.shape, wide_bands)
+            planning_mask = (
+                None if "_confirmed_centerline_catalog" in self.config
+                else build_band_mask(processed_mask.shape, wide_bands)
+            )
             if self._is_cancelled():
                 self._finish("cancelled")
                 return

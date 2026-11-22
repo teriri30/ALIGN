@@ -151,8 +151,8 @@ def test_machine_compatibility_matches_verified_terminal_file_bytes(tmp_path):
     export_machine_compatibility_path(route, str(output))
 
     assert output.read_text(encoding="utf-8") == (
-        "$PATH,0,0,2,30.60105564,116.45186929,0,0,2*\n"
-        "$PATH,0,1,2,30.60035398,116.45161054,0,0,2*\n"
+        "$PATH,0,0,2,30.6010556400,116.4518692900,0,0,2*\n"
+        "$PATH,0,1,2,30.6003539800,116.4516105400,0,0,2*\n"
         "$INFM,0,0.7,0.7,0.7,0.7,0,5,0*\n"
     )
 

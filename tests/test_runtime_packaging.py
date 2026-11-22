@@ -42,6 +42,37 @@ def test_config_first_run_migrates_legacy_file_to_user_data(monkeypatch, tmp_pat
     assert Path(cfg.config_path()).is_file()
 
 
+def test_partial_user_config_inherits_bundled_inference_defaults(monkeypatch, tmp_path):
+    """A saved UI section must not make inference settings drift on restart."""
+    import config as config_module
+    from config import Config
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "config.example.json").write_text(
+        '{"_schema_version":"1.3",'
+        '"model":{"inference_batch_size":4,"inference_device":"cpu",'
+        '"inference_precision":"fp32","tile_capture_size":640},'
+        '"harvester":{}}',
+        encoding="utf-8",
+    )
+    user_root = tmp_path / "user-data"
+    user_config = user_root / "config" / "config.json"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(
+        '{"harvester":{"cutter_width_m":2.1}}', encoding="utf-8"
+    )
+    monkeypatch.setenv("ALIGN_USER_DATA_DIR", str(user_root))
+    monkeypatch.delenv("ALIGN_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(config_module, "bundled_resource", lambda name: bundle / name)
+
+    cfg = Config()
+    assert cfg.load()
+    assert cfg.INFERENCE_BATCH_SIZE == 4
+    assert cfg.section("model")["inference_precision"] == "fp32"
+    assert cfg.section("harvester")["cutter_width_m"] == 2.1
+
+
 def test_resource_resolution_supports_exe_root_and_internal(monkeypatch, tmp_path):
     import sys
     import runtime_paths

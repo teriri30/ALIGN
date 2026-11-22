@@ -197,6 +197,123 @@ def test_cache_restore_rejects_old_mask_when_model_file_changes(tmp_path, monkey
     assert any(item.startswith("AI ") for item in restored["cache_validation_messages"])
 
 
+def _write_inference_cache(tmp_path, monkeypatch):
+    import cache
+    from config import Config
+    from inference import INFERENCE_PIPELINE_VERSION, build_inference_config
+    from provenance import file_sha256, make_stage_record
+    from state import AppState
+
+    monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
+    source = tmp_path / "field.tif"
+    source.write_bytes(b"geotiff-source")
+    model = tmp_path / "model.pt"
+    model.write_bytes(b"model-a")
+    raw_mask = np.ones((6, 6), dtype=np.uint8)
+    cfg = Config()
+    inputs = {
+        "source_sha256": file_sha256(source),
+        "model_sha256": file_sha256(model),
+        "field_boundary": [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]],
+        "inference_config": build_inference_config(cfg),
+        "preprocessing_config": cfg.section("raster_preprocessing"),
+    }
+    record = make_stage_record(
+        "inference", INFERENCE_PIPELINE_VERSION, inputs, raw_mask
+    )
+    state = AppState()
+    state.safe_update(
+        tif_path=str(source),
+        source_sha256=inputs["source_sha256"],
+        current_model_path=str(model),
+        current_model_name=model.name,
+        model_sha256=inputs["model_sha256"],
+        field_boundary=inputs["field_boundary"],
+        inference_done=True,
+        inference_provenance=record,
+    )
+    cache.save_mask(str(source), raw_mask)
+    cache.save_project_state(str(source), state, stage="inference")
+    return source, model, raw_mask, inputs["source_sha256"]
+
+
+def _run_cache_restore(source, source_sha256):
+    from pyside6_app.workers import CacheRestoreWorker
+
+    results = []
+    worker = CacheRestoreWorker(
+        str(source), expected_source_sha256=source_sha256
+    )
+    worker.finished.connect(results.append)
+    worker.run()
+    assert len(results) == 1
+    return results[0]
+
+
+def test_cache_restore_reuses_same_model_and_inference_parameters(tmp_path, monkeypatch):
+    """DECISION-002/006: unchanged evidence is reusable after reopening."""
+    source, _model, raw_mask, source_sha256 = _write_inference_cache(tmp_path, monkeypatch)
+
+    payload = _run_cache_restore(source, source_sha256)
+
+    assert payload["status"] == "completed"
+    restored = payload["result"]
+    assert restored["saved"]["inference_done"] is True
+    assert np.array_equal(restored["raw_mask"], raw_mask)
+    assert not any(item.startswith("AI 掩膜缓存失效") for item in restored["cache_validation_messages"])
+
+
+def test_cache_restore_reuses_mask_when_model_file_is_temporarily_missing(tmp_path, monkeypatch):
+    """A missing executable weight does not invalidate proven cached evidence."""
+    source, model, raw_mask, source_sha256 = _write_inference_cache(tmp_path, monkeypatch)
+    model.unlink()
+
+    payload = _run_cache_restore(source, source_sha256)
+
+    assert payload["status"] == "completed"
+    restored = payload["result"]
+    assert restored["saved"]["inference_done"] is True
+    assert np.array_equal(restored["raw_mask"], raw_mask)
+    assert any("无法重新执行识别" in item for item in restored["cache_validation_messages"])
+
+
+def test_cache_restore_rejects_changed_inference_parameters(tmp_path, monkeypatch):
+    """DECISION-002: changing execution inputs still fails closed."""
+    from config import Config
+
+    source, _model, _raw_mask, source_sha256 = _write_inference_cache(tmp_path, monkeypatch)
+    cfg = Config()
+    original = cfg.snapshot()
+    try:
+        cfg.update_section("model", {"inference_batch_size": 1})
+        payload = _run_cache_restore(source, source_sha256)
+    finally:
+        cfg.replace(original)
+
+    restored = payload["result"]
+    assert restored["saved"]["inference_done"] is False
+    assert restored["raw_mask"] is None
+    assert any("AI 掩膜缓存失效" in item for item in restored["cache_validation_messages"])
+
+
+def test_corrupt_cached_mask_is_not_silently_restored(tmp_path, monkeypatch):
+    """DECISION-002: unreadable binary evidence must be reported and rejected."""
+    source, _model, _raw_mask, source_sha256 = _write_inference_cache(tmp_path, monkeypatch)
+    import cache
+
+    from pathlib import Path
+
+    Path(cache._mask_path(str(source))).write_bytes(b"not-an-npz")
+
+    payload = _run_cache_restore(source, source_sha256)
+
+    assert payload["status"] == "completed"
+    restored = payload["result"]
+    assert restored["saved"]["inference_done"] is False
+    assert restored["raw_mask"] is None
+    assert any("AI 掩膜缓存" in item for item in restored["cache_validation_messages"])
+
+
 def test_cache_restore_rejects_mask_before_run_edge_gate_version(tmp_path, monkeypatch):
     """DECISION-009: v13 geometry cannot survive the run-edge gate change."""
     import cache
@@ -397,6 +514,25 @@ def test_stage_height_models_are_registered_with_complete_training_metadata():
         assert item["compatibility"]["requires_manual_confirmation"] is False
 
 
+def test_git_provenance_queries_do_not_open_a_windows_console(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import provenance
+
+    calls = []
+    no_window = 0x08000000
+    monkeypatch.setattr(provenance.subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
+
+    def run(command, **kwargs):
+        calls.append(kwargs.get("creationflags"))
+        return SimpleNamespace(stdout="abc123\n" if command[1] == "rev-parse" else "")
+
+    monkeypatch.setattr(provenance.subprocess, "run", run)
+    assert provenance.git_revision(tmp_path) == "abc123"
+    assert provenance.git_is_dirty(tmp_path) is False
+    assert calls == [no_window, no_window]
+
+
 def test_provenance_canonical_json_normalises_nonfinite_metadata():
     """DECISION-005: preprocessing provenance has stable canonical serialization."""
     from provenance import canonical_json_bytes
@@ -448,11 +584,13 @@ def test_offline_manifest_checker_checks_every_machine_file_and_point_count(tmp_
         "$PATH,0,1,2,30.00100000,116.00000000,0,0,2*\n"
         f"{infm}\n",
         encoding="utf-8",
+        newline="\n",
     )
     second.write_text(
         "$PATH,0,0,1,30.00200000,116.00000000,0,0,2*\n"
         f"{infm}\n",
         encoding="utf-8",
+        newline="\n",
     )
     records = {
         stage: make_stage_record(stage, "v1", {"input": "fixed"}, {stage: 1})
@@ -486,10 +624,74 @@ def test_offline_manifest_checker_checks_every_machine_file_and_point_count(tmp_
         "$PATH,0,1,2,30.00300000,116.00000000,0,0,2*\n"
         f"{infm}\n",
         encoding="utf-8",
+        newline="\n",
     )
     errors = verify_manifest(manifest_path)
     assert any("output file SHA-256 does not match manifest" in error for error in errors)
     assert any("point count does not match manifest" in error for error in errors)
+
+
+@pytest.mark.parametrize("variant", [
+    "crlf", "bom", "extra_record", "route_id", "coord_precision", "coord_range",
+    "offset", "total", "status", "missing_infm", "altered_infm", "over_capacity",
+])
+def test_offline_manifest_checker_enforces_current_machine_txt_layout(tmp_path, variant):
+    """DECISION-001: matching hashes and manifest metadata cannot waive terminal syntax."""
+    import json
+    from integrity_check import verify_manifest
+    from provenance import file_sha256, make_stage_record
+
+    row = "$PATH,0,0,1,30.00000000,116.00000000,0,0,2*\n"
+    final = "$INFM,0,0.7,0.7,0.7,0.7,0,5,0*\n"
+    payloads = {
+        "bom": "\ufeff" + row + final,
+        "crlf": (row + final).replace("\n", "\r\n"),
+        "extra_record": "0\n" + row + final,
+        "route_id": row.replace("$PATH,0,", "$PATH,1,") + final,
+        "coord_precision": row.replace("30.00000000", "30.0") + final,
+        "coord_range": row.replace("30.00000000", "91.00000000") + final,
+        "offset": row.replace(",0,0,2*", ",NaN,0,2*") + final,
+        "total": row.replace(",0,0,1,", ",0,0,2,") + final,
+        "status": row.replace(",2*", ",1*") + final,
+        "missing_infm": row,
+        "altered_infm": row + final.replace(",5,", ",15,"),
+        "over_capacity": "".join(
+            f"$PATH,0,{index},51,30.{index:08d},116.00000000,0,0,2*\n"
+            for index in range(51)
+        ) + final,
+    }
+    output = tmp_path / "001.txt"
+    output.write_bytes(payloads[variant].encode("utf-8"))
+    manifest = tmp_path / "001.txt.manifest.json"
+    manifest.write_text(json.dumps({
+        "output": {"path": str(output), "format": "$PATH_MACHINE_COMPAT", "sha256": file_sha256(output)},
+        "analysis": {"stage_provenance": {
+            stage: make_stage_record(stage, "v1", {}, []) for stage in ("inference", "mask", "path")
+        }},
+    }), encoding="utf-8")
+    assert verify_manifest(manifest)
+
+
+def test_machine_txt_accepts_verified_terminal_sample_precision(tmp_path):
+    """DECISION-001/075: 华南农大终端真实样例（2026-08 用户提供，10 位小数）必须通过回读校验。"""
+    from machine_path_format import read_machine_path_count
+
+    sample = tmp_path / "第三行.txt"
+    sample.write_bytes(
+        b"$PATH,0,0,3,30.6010661130,116.4518735910,0,0,2*\n"
+        b"$PATH,0,1,3,30.6007227457,116.4517462674,0,0,2*\n"
+        b"$PATH,0,2,3,30.6003441627,116.4516059332,0,0,2*\n"
+        b"$INFM,0,0.7,0.7,0.7,0.7,0,5,0*\n"
+    )
+    assert read_machine_path_count(sample) == 3
+
+    eleven = tmp_path / "001.txt"
+    eleven.write_bytes(
+        b"$PATH,0,0,1,30.60106611301,116.4518735910,0,0,2*\n"
+        b"$INFM,0,0.7,0.7,0.7,0.7,0,5,0*\n"
+    )
+    with pytest.raises(ValueError, match="小数"):
+        read_machine_path_count(eleven)
 
 
 def test_config_updates_are_atomic_and_temporary_overrides_are_restored():

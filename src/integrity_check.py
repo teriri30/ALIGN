@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 
+from machine_path_format import MACHINE_COMPATIBILITY_INFM_LINE, read_machine_path_count
 from provenance import file_sha256, verify_record_integrity
+from xingguang_export import XINGGUANG_FORMAT, read_xingguang_route
 
 
 def _resolve_recorded_path(recorded: str, manifest_path: Path) -> Path:
@@ -15,55 +17,6 @@ def _resolve_recorded_path(recorded: str, manifest_path: Path) -> Path:
         return path
     sibling = manifest_path.parent / path.name
     return sibling
-
-
-def _machine_file_errors(
-    path: Path,
-    expected_count: int | None,
-    protocol: dict,
-) -> list[str]:
-    """Validate the on-disk terminal projection, not only its hash."""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as exc:
-        return [f"machine output cannot be read: {path} ({exc})"]
-
-    errors = []
-    rows = [line for line in lines if line.startswith("$PATH,")]
-    if expected_count is not None and len(rows) != int(expected_count):
-        errors.append(
-            "machine output point count does not match manifest: "
-            f"{path} (expected {int(expected_count)}, got {len(rows)})"
-        )
-
-    final_record = str(protocol.get("final_record") or "")
-    if final_record and (not lines or lines[-1] != final_record):
-        errors.append(f"machine output final record does not match manifest: {path}")
-
-    status_codes = protocol.get("status_codes") or {}
-    expected_status = str(status_codes.get("file_record_status", "2"))
-    for index, row in enumerate(rows):
-        fields = row[:-1].split(",") if row.endswith("*") else []
-        if len(fields) != 9 or fields[0] != "$PATH":
-            errors.append(f"machine output record format is invalid: {path}")
-            break
-        if fields[2] != str(index):
-            errors.append(
-                f"machine output index is not contiguous: {path} (expected {index})"
-            )
-            break
-        if expected_count is not None and fields[3] != str(int(expected_count)):
-            errors.append(
-                "machine output declared total does not match manifest: "
-                f"{path} (record {index})"
-            )
-            break
-        if fields[-1] != expected_status:
-            errors.append(
-                f"machine output status code does not match manifest: {path}"
-            )
-            break
-    return errors
 
 
 def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = False) -> list[str]:
@@ -80,7 +33,21 @@ def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = Fal
         errors.append("output SHA-256 does not match manifest")
 
     path_protocol = output.get("path_protocol") or {}
+    is_xingguang = output.get("format") == XINGGUANG_FORMAT
+    if is_xingguang and output_path.is_file():
+        try:
+            points = read_xingguang_route(output_path)
+            if type(output.get("point_count")) is not int or len(points) != output["point_count"]:
+                errors.append(f"星光 JSON 回读点数与清单不符: {output_path}")
+        except (OSError, ValueError) as exc:
+            errors.append(f"星光 JSON 回读失败: {output_path} ({exc})")
     if str(output.get("format", "")).upper() == "$PATH_MACHINE_COMPAT":
+        final_record = path_protocol.get("final_record")
+        if final_record and final_record != MACHINE_COMPATIBILITY_INFM_LINE:
+            errors.append("manifest final record does not match machine compatibility format")
+        status_codes = path_protocol.get("status_codes") or {}
+        if str(status_codes.get("file_record_status", "2")) != "2":
+            errors.append("manifest status code does not match machine compatibility format")
         output_files = list(path_protocol.get("output_files") or [])
         if not output_files:
             output_files = [str(output.get("path", ""))]
@@ -115,16 +82,16 @@ def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = Fal
                     errors.append(f"manifest point count is invalid: {path}")
                     expected_count = None
             try:
-                rows = [
-                    line
-                    for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.startswith("$PATH,")
-                ]
-            except (OSError, UnicodeError) as exc:
-                errors.append(f"machine output cannot be read: {path} ({exc})")
+                count = read_machine_path_count(path)
+            except (OSError, ValueError) as exc:
+                errors.append(f"兼容 TXT 回读失败: {path} ({exc})")
                 continue
-            actual_total += len(rows)
-            errors.extend(_machine_file_errors(path, expected_count, path_protocol))
+            actual_total += count
+            if expected_count is not None and count != expected_count:
+                errors.append(
+                    "machine output point count does not match manifest: "
+                    f"{path} (expected {expected_count}, got {count})"
+                )
         if expected_total is not None:
             try:
                 if actual_total != int(expected_total):
@@ -139,6 +106,17 @@ def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = Fal
     for stage in ("inference", "mask", "path"):
         record = stages.get(stage) or {}
         if not record:
+            if stage == "path" and is_xingguang and path_protocol.get("manual_route"):
+                manual = path_protocol["manual_route"]
+                if (
+                    isinstance(manual, dict)
+                    and manual.get("schema") == "align.manual-route.v1"
+                    and manual.get("automatic_planning_provenance_valid") is False
+                    and path_protocol.get("manual_route_validated") is True
+                    and output.get("preview_only") is True
+                    and output.get("machine_executable") is False
+                ):
+                    continue
             errors.append(f"{stage} provenance record is missing")
             continue
         try:

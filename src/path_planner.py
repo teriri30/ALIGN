@@ -9,6 +9,7 @@
   - contour:     Contour/spiral ordering — 外圈向内访问现有作业中心线
 """
 import math, csv, json, os, tempfile, hashlib
+from decimal import Decimal
 from typing import Any, List, Tuple, Optional, Dict
 import numpy as np
 import cv2
@@ -32,6 +33,7 @@ from row_geometry import (
     field_polygon_local,
     field_polygon_local_report,
     meters_per_pixel,
+    sanitize_field_polygon,
     smooth_1d,
 )
 from headland_turn_validation import (
@@ -40,9 +42,14 @@ from headland_turn_validation import (
     polyline_inside_mask,
     validate_fixed_turn_candidate,
 )
+from machine_path_format import (
+    MACHINE_COMPATIBILITY_INFM_LINE,
+    MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE,
+)
+from xingguang_export import XINGGUANG_WAYPOINT_MODE, prepare_xingguang_route, straight_waypoint_indices
 
 
-PATH_PLANNING_VERSION = "footprint-path-v36"
+PATH_PLANNING_VERSION = "footprint-path-v37"
 
 
 def _adjacent_snake_order_work_lines(
@@ -2292,6 +2299,7 @@ TURN_STRATEGY_LABELS = {
     "alpha": "紧凑α折返",
     "contour": "套圈转弯",
     "auto": "按行距自适应组合",
+    XINGGUANG_WAYPOINT_MODE: "星光农机 · 逐点直行",
 }
 
 
@@ -5146,7 +5154,7 @@ def export_path_format(geo_points: List[Dict], output_path: str):
             )
             f.write(
                 f"$PATH,{cfg.ROUTE_ID},{index},{total},"
-                f"{float(point['lat']):.8f},{float(point['lon']):.8f},"
+                f"{float(point['lat']):.10f},{float(point['lon']):.10f},"
                 f"{cfg.OFFSET_X},{cfg.OFFSET_Y},{status}*\n"
             )
         f.write(f"{cfg.INFM_LINE}\n")
@@ -5154,7 +5162,6 @@ def export_path_format(geo_points: List[Dict], output_path: str):
 
 MACHINE_COMPATIBILITY_PROTOCOL = "machine_harvester_straight_turn_v1"
 MACHINE_COMPATIBILITY_DEDUP_DISTANCE_M = 0.02
-MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE = 50
 
 
 def _machine_compatibility_output_paths(
@@ -5205,12 +5212,12 @@ def _machine_compatibility_output_paths(
 def _plain_offset_field(value) -> str:
     """Render an export offset as a plain number (``0.00`` -> ``0``)."""
     try:
-        return f"{float(value):g}"
-    except (TypeError, ValueError):
-        return str(value)
-
-
-MACHINE_COMPATIBILITY_INFM_LINE = "$INFM,0,0.7,0.7,0.7,0.7,0,5,0*"
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("兼容 TXT 偏移量须为有限数值") from exc
+    if not math.isfinite(number):
+        raise ValueError("兼容 TXT 偏移量须为有限数值")
+    return format(Decimal(f"{number:g}"), "f")
 
 
 def _write_machine_compatibility_file(
@@ -5224,6 +5231,8 @@ def _write_machine_compatibility_file(
     offsets are plain numbers, every record carries the fixed terminal
     status code ``2`` (``...2*``), and the final ``$INFM`` line is fixed.
     """
+    offset_x = _plain_offset_field(cfg.OFFSET_X)
+    offset_y = _plain_offset_field(cfg.OFFSET_Y)
     # The verified terminal sample uses LF, including on Windows.  Do not let
     # text-mode newline translation turn it into CRLF.
     with _atomic_text_writer(output_path, encoding="utf-8", newline="\n") as handle:
@@ -5231,9 +5240,8 @@ def _write_machine_compatibility_file(
         for index, point in enumerate(points):
             handle.write(
                 f"$PATH,0,{index},{total},"
-                f"{float(point['lat']):.8f},{float(point['lon']):.8f},"
-                f"{_plain_offset_field(cfg.OFFSET_X)},"
-                f"{_plain_offset_field(cfg.OFFSET_Y)},2*\n"
+                f"{float(point['lat']):.10f},{float(point['lon']):.10f},"
+                f"{offset_x},{offset_y},2*\n"
             )
         handle.write(f"{MACHINE_COMPATIBILITY_INFM_LINE}\n")
 
@@ -5656,8 +5664,7 @@ def export_machine_compatibility_path(
 ) -> Tuple[List[Dict], Dict]:
     """Export straight-turn terminal PATH files, max 50 points each.
 
-    Each written record follows the supplied terminal sample: a standalone
-    point-index line, then ``$PATH,0,index,total,lat,lon,offset_x,offset_y,2*``
+    Each written record starts with ``$PATH,0,index,total,lat,lon,offset_x,offset_y,2*``
     (offsets as plain numbers, status code fixed to ``2``).
 
     When one file is enough, a caller-supplied file path is preserved.  When
@@ -9336,6 +9343,95 @@ def _connect_work_regions_independently_legacy(
     return combined_path, combined_types, assessment, ordered_regions
 
 
+def _connect_xingguang_work_lines(work_lines, state, main_angle, *, extension_m=2.0, mpp=0.0):
+    """DECISION-075/076: preserve the work geometry; right-angle headland turns.
+
+    转弯线端点化：相邻作业线之间用「延长 → 横移 → 进入」三段直角航点连接，
+    两个转向点都落在田头延长线上（作物区外），避免在中心线端点原地转向碾压
+    对向稻株。extension_m 为 0 或影像尺度未知时退化为端点直连（旧行为）。
+    """
+    entry = getattr(state, "entry_point", None)
+    if entry is not None:
+        entry = (
+            entry[0] - int(getattr(state, "mask_offset_x", 0)),
+            entry[1] - int(getattr(state, "mask_offset_y", 0)),
+        )
+    ordered, ordering = _adjacent_snake_order_work_lines(work_lines, entry, main_angle)
+    segments = []
+    kinds = []
+    extension_px = 0.0
+    if extension_m and mpp and math.isfinite(mpp) and mpp > 0:
+        extension_px = float(extension_m) / mpp
+
+    def _unit(a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        norm = math.hypot(dx, dy)
+        return (dx / norm, dy / norm) if norm > 1e-9 else None
+
+    previous = entry
+    for line in ordered:
+        points = [line[index] for index in straight_waypoint_indices(line)]
+        # 星光终端硬性要求相邻航点 >1 m：弯曲中心线保留的折点常只隔
+        # 零点几米，必须在规划侧抽稀（否则导出协议门禁整条路线拒绝）。
+        if mpp and math.isfinite(mpp) and mpp > 0 and len(points) > 2:
+            min_spacing_px = 1.05 / mpp
+            thinned = [points[0]]
+            for candidate in points[1:-1]:
+                if math.dist(candidate, thinned[-1]) >= min_spacing_px:
+                    thinned.append(candidate)
+            while len(thinned) > 1 and math.dist(points[-1], thinned[-1]) < min_spacing_px:
+                thinned.pop()
+            thinned.append(points[-1])
+            points = thinned
+        if previous is not None and math.dist(previous, points[-1]) < math.dist(previous, points[0]):
+            points.reverse()
+        if segments and segments[-1][-1] != points[0]:
+            end_prev, start_next = segments[-1][-1], points[0]
+            connector = None
+            if extension_px > 0 and len(segments[-1]) >= 2 and len(points) >= 2:
+                # 折点方向噪声大（中心线保留真实弯曲），用端点向内约 1.5 m
+                # 弧长的平均方向作延长轴，与田头锚点外延同一口径。
+                u_prev = _line_outward_direction(segments[-1], "end", mpp) \
+                    or _unit(segments[-1][-2], end_prev)
+                u_next_out = _line_outward_direction(points, "start", mpp) \
+                    or _unit(points[1], start_next)
+                if u_prev is not None and u_next_out is not None:
+                    # 两侧线头方向可能不一致（弯曲线端钩转）。两段延长若各走
+                    # 各的方向，横移段无法同时与两边垂直；统一取平均田头轴向，
+                    # 滞后一侧按轴向错位多延长 t，转弯子午线对齐后两端精确 90°。
+                    ux, uy = u_prev[0] + u_next_out[0], u_prev[1] + u_next_out[1]
+                    un = math.hypot(ux, uy)
+                    u_axis = (ux / un, uy / un) if un > 1e-9 else u_prev
+                    axial_offset = (
+                        (start_next[0] - end_prev[0]) * u_axis[0]
+                        + (start_next[1] - end_prev[1]) * u_axis[1]
+                    )
+                    ext_prev = extension_px + max(0.0, axial_offset)
+                    ext_next = extension_px + max(0.0, -axial_offset)
+                    p1 = (
+                        end_prev[0] + u_axis[0] * ext_prev,
+                        end_prev[1] + u_axis[1] * ext_prev,
+                    )
+                    p2 = (
+                        start_next[0] + u_axis[0] * ext_next,
+                        start_next[1] + u_axis[1] * ext_next,
+                    )
+                    connector = [end_prev, p1, p2, start_next]
+            segments.append(connector or [end_prev, start_next])
+            kinds.append("turn_approach")
+        segments.append(points)
+        kinds.append("work")
+        previous = points[-1]
+    return segments, kinds, {
+        "strategy": XINGGUANG_WAYPOINT_MODE,
+        "label": TURN_STRATEGY_LABELS[XINGGUANG_WAYPOINT_MODE],
+        "used_strategies": [XINGGUANG_WAYPOINT_MODE],
+        "turn_decisions": [],
+        "contour_ordering": ordering,
+        "machine_executable": False,
+    }
+
+
 def _connect_work_regions(
     work_regions: List[Dict],
     *,
@@ -9389,17 +9485,32 @@ def _connect_work_regions(
         # the route, but may never sit mid-route and force a diagonal turn to
         # the next full-length line.
         global_config["_contour_allow_terminal_short_line"] = True
-    full_path, segment_types, assessment = _connect_work_lines(
-        global_work_lines,
-        geo=geo,
-        state=state,
-        min_turn_radius_m=min_turn_radius_m,
-        turn_strategy=turn_strategy,
-        config=global_config,
-        return_diagnostics=True,
-        global_main_angle=global_main_angle,
-        processed_mask=processed_mask,
-    )
+    if turn_strategy == XINGGUANG_WAYPOINT_MODE:
+        raw_extension = (global_config or {}).get("headland_turn_extension_m", 2.0)
+        # 显式给 0 必须退化为端点直连，不能被 `or` 吞掉。
+        extension_m = float(2.0 if raw_extension is None else raw_extension)
+        try:
+            mpp = meters_per_pixel(processed_mask, geo, state)
+        except (ValueError, TypeError):
+            # 尺度未知时退化为端点直连（保持 DECISION-075 旧行为）。
+            mpp = 0.0
+        full_path, segment_types, assessment = _connect_xingguang_work_lines(
+            global_work_lines, state, global_main_angle,
+            extension_m=extension_m,
+            mpp=mpp,
+        )
+    else:
+        full_path, segment_types, assessment = _connect_work_lines(
+            global_work_lines,
+            geo=geo,
+            state=state,
+            min_turn_radius_m=min_turn_radius_m,
+            turn_strategy=turn_strategy,
+            config=global_config,
+            return_diagnostics=True,
+            global_main_angle=global_main_angle,
+            processed_mask=processed_mask,
+        )
     assessment = dict(assessment or {})
     contour_ordering = dict(assessment.get("contour_ordering") or {})
     contour_ordering.update({
@@ -9805,6 +9916,66 @@ def prepare_operator_centerline_plan(
     }
 
 
+def _prepare_confirmed_centerline_plan(catalog, processed_mask, main_angle, geo, state, config):
+    """DECISION-024/072: connect the confirmed geometry without rebuilding its catalog."""
+    from work_band_selection import (
+        apply_operator_centerlines,
+        rasterize_centerline_coverage,
+        resolve_centerline_selection,
+    )
+
+    catalog = {**catalog, "items": [dict(item) for item in catalog.get("items", [])]}
+    selected, report = resolve_centerline_selection(catalog, config.get("selected_centerline_ids"))
+    report.update(selection_origin="operator", candidate_count=len(catalog["items"]))
+    regions = {}
+    for item in sorted(selected, key=lambda item: (item.get("region_order", 0), item.get("region_line_index", 0))):
+        region = regions.setdefault(item.get("region_id"), {
+            "region_id": item.get("region_id"), "kind": item.get("kind"),
+            "line_source": item.get("line_source"), "work_lines": [],
+            "work_line_source_ids": [], "selected_centerline_ids": [],
+        })
+        region["work_lines"].append(list(item.get("centerline") or item.get("work_line") or []))
+        region["work_line_source_ids"].append(list(item.get("source_band_ids") or []))
+        region["selected_centerline_ids"].append(item["id"])
+    work_regions = list(regions.values())
+    for region in work_regions:
+        region["line_count"] = len(region["work_lines"])
+        region["selected_work_band_ids"] = list(region["selected_centerline_ids"])
+
+    layout = {"centerline_source": "confirmed_catalog"}
+    overrides = config.get("operator_centerlines")
+    if overrides:
+        work_regions, catalog, layout["operator_centerline_application"] = apply_operator_centerlines(
+            work_regions, catalog, overrides, main_angle,
+        )
+    field_polygon, field_geometry = field_polygon_local_report(state, processed_mask.shape[:2])
+    _, boundary_filter = _filter_generated_centerline_regions_to_field(work_regions, field_polygon)
+    if field_polygon is None or boundary_filter["excluded"]:
+        reasons = _centerline_hard_reasons(field_geometry, boundary_filter, [])
+        raise ValueError("已确认作业线未通过田界校验：" + "；".join(reasons))
+
+    support = config.get("planning_support_mask")
+    planned_mask = rasterize_centerline_coverage(
+        catalog, report["selected_ids"], shape=processed_mask.shape[:2],
+        cutter_width_m=float(_harvester_specs(state)["cutter_width_m"]),
+        meters_per_pixel=meters_per_pixel(processed_mask, geo, state),
+        support_mask=support if isinstance(support, np.ndarray) else processed_mask,
+    )
+    work_lines = [line for region in work_regions for line in region["work_lines"]]
+    layout.update(
+        centerline_catalog=catalog, work_band_catalog=catalog,
+        centerline_selection=report, work_band_selection=report,
+        field_boundary_geometry=field_geometry, centerline_field_boundary_filter=boundary_filter,
+        work_regions=[{key: value for key, value in region.items() if key != "work_lines"} for region in work_regions],
+        selected_work_line_count=len(work_lines), selected_centerline_count=len(work_lines),
+        planning_scope="operator_selected_centerlines",
+    )
+    return {
+        "work_lines": work_lines, "work_regions": work_regions, "planned_mask": planned_mask,
+        "layout": layout, "executed_config": config,
+    }
+
+
 def plan_path(wide_bands: List[Dict],
               processed_mask: np.ndarray,
               main_angle: float,
@@ -9881,6 +10052,10 @@ def plan_path(wide_bands: List[Dict],
         if str(turn_strategy).strip().lower() == "auto"
         else normalize_turn_strategy(turn_strategy)
     )
+    waypoint_mode = turn_strategy == XINGGUANG_WAYPOINT_MODE
+    if waypoint_mode:
+        cfg["centerline_endpoint_repair_enabled"] = False
+        cfg["work_line_endpoint_extension_m"] = 0.0
 
     log.info(
         "=== 足迹约束路径规划开始: "
@@ -9890,23 +10065,28 @@ def plan_path(wide_bands: List[Dict],
         f"转弯={turn_strategy} ==="
     )
 
-    _report(0.12, "生成全部候选中心线")
+    confirmed_catalog = cfg.pop("_confirmed_centerline_catalog", None)
+    _report(0.12, "读取已确认作业线" if confirmed_catalog is not None else "生成全部候选中心线")
     abort_if_cancelled()
-    prepared = prepare_operator_centerline_plan(
-        wide_bands,
-        processed_mask,
-        main_angle,
-        geo=geo,
-        state=state,
-        config=cfg,
-        progress_callback=progress_callback,
-        detected_mask=detected_mask,
-        all_bands=all_bands,
-    )
+    if confirmed_catalog is not None:
+        prepared = _prepare_confirmed_centerline_plan(
+            confirmed_catalog, processed_mask, main_angle, geo, state, cfg,
+        )
+    else:
+        prepared = prepare_operator_centerline_plan(
+            wide_bands,
+            processed_mask,
+            main_angle,
+            geo=geo,
+            state=state,
+            config=cfg,
+            progress_callback=progress_callback,
+            detected_mask=detected_mask,
+            all_bands=all_bands,
+        )
     work_lines = prepared["work_lines"]
     work_regions = prepared["work_regions"]
     planned_mask = prepared["planned_mask"]
-    planning_bands = prepared["planning_bands"]
     layout = prepared["layout"]
     cfg = prepared["executed_config"]
     # 端点修复尖端点传给发射阶段：绿色作业段还原为原行带中心线，超出原
@@ -9959,7 +10139,7 @@ def plan_path(wide_bands: List[Dict],
             },
         }
 
-    _report(0.76, "地头转弯候选生成")
+    _report(0.76, "连接星光航点" if waypoint_mode else "地头转弯候选生成")
 
     def evaluate_strategy(strategy_key: str) -> Dict:
         abort_if_cancelled()
@@ -10092,7 +10272,7 @@ def plan_path(wide_bands: List[Dict],
             "turn_assessment": candidate_assessment,
         }
 
-    _report(0.84, "固定转弯策略足迹验证")
+    _report(0.84, "逐点直行足迹验证" if waypoint_mode else "固定转弯策略足迹验证")
     candidate_results = []
     for strategy_key in _candidate_strategies_for_request(turn_strategy):
         abort_if_cancelled()
@@ -10169,6 +10349,28 @@ def plan_path(wide_bands: List[Dict],
 
     _report(0.94, "坐标转换")
     geo_points = path_to_geo(path_segments, geo, state, segment_types)
+    if waypoint_mode:
+        geo_segments = []
+        start = 0
+        for segment in path_segments:
+            stop = start + len(segment)
+            geo_segments.append(geo_points[start:stop])
+            start = stop
+        try:
+            points = prepare_xingguang_route(geo_segments, segment_types, waypoint_mode=True)
+            validation["xingguang_waypoint_count"] = len(points)
+            boundary = sanitize_field_polygon(getattr(state, "field_boundary", None))
+            if boundary is None:
+                raise ValueError("请先确认有效田块边界，再规划星光作业路线")
+            validate_machine_compatibility_geometry(
+                points, field_polygon=boundary,
+                forbidden_regions=getattr(state, "forbidden_regions", None),
+            )
+        except ValueError as exc:
+            validation["valid"] = False
+            validation["xingguang_protocol_issue"] = str(exc)
+            validation["issues"].append(str(exc))
+            description += f"。{exc}"
     display_path_segments = _path_to_global_coords(path_segments, state)
     offset_x = float(getattr(state, "mask_offset_x", 0) or 0) if state is not None else 0.0
     offset_y = float(getattr(state, "mask_offset_y", 0) or 0) if state is not None else 0.0
