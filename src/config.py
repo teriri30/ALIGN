@@ -40,6 +40,7 @@ HARVESTER_PARAM_SOURCE_LABELS = {
     "user_entered": "用户填写（未提供实测证据）",
     "user_measured": "用户实测记录",
     "legacy_unverified": "历史缓存（来源未记录）",
+    "preset_reference": "暂用华南农大尺寸（待实测）",
 }
 HARVESTER_FORMAL_MEASURED_SOURCES = frozenset({"user_measured"})
 
@@ -71,13 +72,33 @@ def _validated_number(section: dict, key: str, *, minimum=None, maximum=None, st
         raise ConfigValidationError(f"{key} must be <= {maximum}")
 
 
+def _validate_harvester(harvester: dict):
+    for key in HARVESTER_PARAM_KEYS:
+        if key != "cutter_forward_offset_m" or harvester.get(key) is not None:
+            _validated_number(harvester, key, minimum=0.0, strict_min=True)
+    if harvester.get("cutter_forward_offset_m") is not None:
+        cutter_forward_offset = float(harvester["cutter_forward_offset_m"])
+        track_length = float(harvester.get("track_length_m", DEFAULT_HARVESTER_PARAMS["track_length_m"]))
+        wheelbase = float(harvester.get("wheelbase_m", DEFAULT_HARVESTER_PARAMS["wheelbase_m"]))
+        max_forward_offset = max(3.0, track_length + wheelbase)
+        if cutter_forward_offset > max_forward_offset:
+            raise ConfigValidationError(
+                "cutter_forward_offset_m is implausibly far from "
+                f"track_contact_center; must be <= {max_forward_offset:.2f} "
+                "for the configured track_length_m and wheelbase_m"
+            )
+    if "track_width_m" in harvester and "track_gauge_m" in harvester:
+        if float(harvester["track_width_m"]) >= float(harvester["track_gauge_m"]):
+            raise ConfigValidationError("track_width_m must be smaller than track_gauge_m")
+
+
 def validate_config(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ConfigValidationError("configuration root must be an object")
     schema_version = str(raw.get("_schema_version", "1.1"))
     if schema_version not in {"1.1", "1.2", "1.3"}:
         raise ConfigValidationError(f"unsupported _schema_version: {schema_version}")
-    for name in ("model", "harvester", "path_planning", "mask_processing", "raster_preprocessing", "geo"):
+    for name in ("model", "harvester", "harvester_presets", "path_planning", "mask_processing", "raster_preprocessing", "geo"):
         if name in raw and not isinstance(raw[name], dict):
             raise ConfigValidationError(f"{name} must be an object")
 
@@ -134,38 +155,42 @@ def validate_config(raw: dict) -> dict:
                 "inference_precision must be auto, fp32, or fp16"
             )
 
-    harvester = raw.get("harvester", {})
-    for key in (
-        "cutter_width_m", "track_width_m", "track_gauge_m", "wheelbase_m",
-        "track_length_m", "turn_radius_m", "work_speed_mps",
-        "turn_speed_mps", "entry_speed_mps",
-    ):
-        _validated_number(harvester, key, minimum=0.0, strict_min=True)
-    if harvester.get("cutter_forward_offset_m") is not None:
-        _validated_number(
-            harvester, "cutter_forward_offset_m", minimum=0.0, strict_min=True
-        )
-        cutter_forward_offset = float(harvester["cutter_forward_offset_m"])
-        track_length = float(
-            harvester.get(
-                "track_length_m", DEFAULT_HARVESTER_PARAMS["track_length_m"]
-            )
-        )
-        wheelbase = float(
-            harvester.get("wheelbase_m", DEFAULT_HARVESTER_PARAMS["wheelbase_m"])
-        )
-        max_forward_offset = max(3.0, track_length + wheelbase)
-        if cutter_forward_offset > max_forward_offset:
+    _validate_harvester(raw.get("harvester", {}))
+    from harvester_presets import (  # 惰性导入：避免 config 与预设注册表相互依赖
+        CUSTOM_MACHINE_PREFIX, MAX_PRESET_LABEL_LENGTH, PROTOCOL_LABELS,
+        BUILTIN_PRESETS,
+    )
+    for key, preset in raw.get("harvester_presets", {}).items():
+        if not isinstance(preset, dict):
+            raise ConfigValidationError(f"harvester_presets.{key} must be an object")
+        if not isinstance(preset.get("params", {}), dict):
+            raise ConfigValidationError(f"harvester_presets.{key}.params must be an object")
+        if not isinstance(preset.get("sources", {}), dict):
+            raise ConfigValidationError(f"harvester_presets.{key}.sources must be an object")
+        if preset.get("params"):
+            _validate_harvester(preset["params"])
+        # DECISION-076: 预设可自定义名称与协议；内置键可改名，自定义键必须 custom_ 前缀。
+        if "label" in preset:
+            label = preset["label"]
+            if (
+                not isinstance(label, str)
+                or not label.strip()
+                or len(label.strip()) > MAX_PRESET_LABEL_LENGTH
+            ):
+                raise ConfigValidationError(
+                    f"harvester_presets.{key}.label 须为 1-{MAX_PRESET_LABEL_LENGTH} 个字符"
+                )
+        if "protocol" in preset and preset["protocol"] not in PROTOCOL_LABELS:
             raise ConfigValidationError(
-                "cutter_forward_offset_m is implausibly far from "
-                f"track_contact_center; must be <= {max_forward_offset:.2f} "
-                "for the configured track_length_m and wheelbase_m"
+                f"harvester_presets.{key}.protocol 须为已知协议：{sorted(PROTOCOL_LABELS)}"
             )
-    if "track_width_m" in harvester and "track_gauge_m" in harvester:
-        if float(harvester["track_width_m"]) >= float(harvester["track_gauge_m"]):
-            raise ConfigValidationError("track_width_m must be smaller than track_gauge_m")
+        if key not in BUILTIN_PRESETS and not str(key).startswith(CUSTOM_MACHINE_PREFIX):
+            raise ConfigValidationError(
+                f"harvester_presets 自定义预设键须以 {CUSTOM_MACHINE_PREFIX} 开头：{key}"
+            )
 
     planning = raw.get("path_planning", {})
+    _validated_number(planning, "headland_turn_extension_m", minimum=0.3, maximum=20.0)
     if "work_line_mode" in planning and str(planning["work_line_mode"]) not in {
         "band_centerline", "footprint_optimized",
         "band_centerline_with_footprint_validation",
@@ -470,6 +495,19 @@ def save_json_atomic(path: str, data: dict):
         raise
 
 
+def _merge_config_defaults(defaults: dict, overrides: dict) -> dict:
+    """Merge persisted user overrides onto the shipped configuration."""
+    if not isinstance(defaults, dict):
+        return deepcopy(overrides) if isinstance(overrides, dict) else {}
+    merged = deepcopy(defaults)
+    for key, value in (overrides or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config_defaults(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
 class Config:
     _instance = None
     _instance_lock = threading.Lock()
@@ -507,7 +545,15 @@ class Config:
         if os.path.exists(load_path):
             try:
                 with open(load_path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
+                    user_raw = json.load(f)
+                defaults = {}
+                if (
+                    os.path.isfile(example_path)
+                    and os.path.abspath(example_path) != os.path.abspath(load_path)
+                ):
+                    with open(example_path, "r", encoding="utf-8") as f:
+                        defaults = json.load(f)
+                raw = _merge_config_defaults(defaults, user_raw)
                 validated = validate_config(raw)
                 with self._lock:
                     self._raw = validated
@@ -659,6 +705,13 @@ class Config:
     def MIN_CORRIDOR_WIDTH_M(self) -> float: return self._get("path_planning", "min_corridor_width_m", default=0.8)
     @property
     def MIN_TURN_RADIUS_M(self) -> float: return self._get("path_planning", "min_turn_radius_m", default=1.0)
+    @property
+    def HEADLAND_TURN_EXTENSION_M(self) -> float:
+        """DECISION-076: 星光逐点直行模式的田头延长距离（米）。
+
+        端点化转弯线（延长→横移→进入，两个直角）的延长段长度；转向点落在
+        作物区外，避免在中心线端点原地转向碾压对向稻株。"""
+        return self._get("path_planning", "headland_turn_extension_m", default=2.0)
 
     @property
     def HEADLAND_ANGLE_THRESH_DEG(self) -> float: return self._get("mask_processing", "headland_angle_thresh_deg", default=60.0)
@@ -714,7 +767,7 @@ class Config:
     @property
     def DEFAULT_EPSG(self) -> str: return self._get("geo", "default_epsg", default="32650")
     @property
-    def MASK_OPACITY(self) -> float: return self._get("ui", "mask_opacity", default=0.3)
+    def MASK_OPACITY(self) -> float: return self._get("ui", "mask_opacity", default=0.45)
 
     @property
     def ROUTE_ID(self) -> int: return self._get("export", "route_id", default=0)

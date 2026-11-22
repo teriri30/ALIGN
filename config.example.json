@@ -161,7 +161,7 @@
     "max_gsd_variation_ratio": 0.1
   },
   "ui": {
-    "mask_opacity": 0.3
+    "mask_opacity": 0.45
   },
   "export": {
     "gate_mode": "confirm",

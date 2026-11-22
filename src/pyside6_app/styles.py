@@ -106,12 +106,34 @@ FONT_FAMILIES = (
 FONT_FAMILY_CSS = ",".join(f'"{name}"' for name in FONT_FAMILIES)
 FONT_POINT_SIZE = 10
 
+# 界面缩放（视图菜单「界面缩放」100%/125%/150%）。只放大文字，
+# 不缩放布局与控件像素（进度条/滚动条等保持原样），避免高倍率下布局被撑破。
+_UI_SCALE = 1.0
+
+
+def set_ui_scale(factor: float):
+    """设置全局界面缩放倍率（1.0 / 1.25 / 1.5）。即时生效，需重建样式表。"""
+    global _UI_SCALE
+    try:
+        _UI_SCALE = max(0.5, min(2.0, float(factor)))
+    except (TypeError, ValueError):
+        _UI_SCALE = 1.0
+
+
+def ui_scale() -> float:
+    return _UI_SCALE
+
+
+def scaled_px(px: int) -> int:
+    """样式表像素值按界面缩放倍率换算（只用于 font-size 类文字尺寸）。"""
+    return max(1, int(round(px * _UI_SCALE)))
+
 
 def ui_font(point_size: int, weight=None):
     """统一字体：数字/英文 Times New Roman，中文微软雅黑。"""
     from PySide6.QtGui import QFont
 
-    font = QFont(FONT_FAMILIES[0], point_size)
+    font = QFont(FONT_FAMILIES[0], max(1, int(round(point_size * _UI_SCALE))))
     if hasattr(font, "setFamilies"):
         font.setFamilies(list(FONT_FAMILIES))
     if weight is not None:
@@ -129,7 +151,7 @@ QMainWindow {{ background: {_('bg_dark')}; }}
    统一由 QApplication.setFont(build_app_font()) 提供。
    注意：QSS 只认 C 风格块注释，用井号写注释会把紧随其后的规则整条吞掉；
    注释里也不能再出现块注释的结束符，否则注释会提前闭合。 */
-QWidget {{ color: {_('text')}; font-size: 14px; }}
+QWidget {{ color: {_('text')}; font-size: {scaled_px(14)}px; }}
 QWidget#central {{ background: {_('bg_dark')}; }}
 QMenuBar {{ background: {_('bg_darkest')}; border-bottom: 1px solid {_('border')}; padding: 2px 4px; }}
 QMenuBar::item {{ padding: 4px 14px; border-radius: 4px; }}
@@ -145,7 +167,7 @@ QCheckBox::indicator:checked {{ background: {_('accent')}; border-color: {_('acc
 QPushButton {{ background: {_('btn_default')}; color: {_('text')}; border: 1px solid {_('border')}; border-radius: 6px; padding: 6px 18px; min-height: 28px; }}
 QPushButton:hover {{ background: {_('btn_default_hover')}; }}
 QPushButton:disabled {{ background: {_('btn_disabled')}; color: {_('btn_disabled_text')}; }}
-QPushButton#primary {{ background: {_('accent')}; color: {_('on_accent')}; font-weight: bold; border: none; border-radius: 8px; padding: 10px 24px; font-size: 15px; }}
+QPushButton#primary {{ background: {_('accent')}; color: {_('on_accent')}; font-weight: bold; border: none; border-radius: 8px; padding: 10px 24px; font-size: {scaled_px(15)}px; }}
 QPushButton#primary:hover {{ background: {_('accent_hover')}; }}
 QToolButton {{ background: transparent; color: {_('text')}; border: 1px solid transparent; border-radius: 6px; padding: 5px 12px; }}
 QToolButton:hover {{ background: {_('bg_hover')}; }}
@@ -153,15 +175,15 @@ QToolButton:checked {{ background: {_('accent_bg')}; border-color: {_('accent')}
 QToolButton:disabled {{ color: {_('btn_disabled_text')}; }}
 QGroupBox {{ border: 1px solid {_('border')}; border-radius: 8px; margin-top: 14px; padding: 16px 12px 12px; }}
 QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 14px; padding: 0 8px; }}
-QLabel#title {{ font-size: 19px; font-weight: 600; color: {_('text_bright')}; }}
-QLabel#dim {{ color: {_('text_dim')}; font-size: 12px; }}
-QTextEdit {{ background: {_('bg_darkest')}; border: 1px solid {_('border')}; border-radius: 6px; font-family: "Cascadia Code","Consolas",monospace; font-size: 13px; padding: 6px; }}
-QProgressBar {{ background: {_('bg_light')}; border: none; border-radius: 3px; text-align: center; height: 6px; }}
+QLabel#title {{ font-size: {scaled_px(19)}px; font-weight: 600; color: {_('text_bright')}; }}
+QLabel#dim {{ color: {_('text_dim')}; font-size: {scaled_px(12)}px; }}
+QTextEdit {{ background: {_('bg_darkest')}; border: 1px solid {_('border')}; border-radius: 6px; font-family: "Cascadia Code","Consolas",monospace; font-size: {scaled_px(13)}px; padding: 6px; }}
+QProgressBar {{ background: {_('bg_light')}; border: 1px solid {_('border')}; border-radius: 4px; text-align: center; height: 8px; }}
 QProgressBar::chunk {{ background: {_('accent')}; border-radius: 3px; }}
 QSlider::groove:horizontal {{ background: {_('bg_light')}; height: 4px; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {_('accent')}; width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; }}
 QSlider::sub-page:horizontal {{ background: {_('accent')}; border-radius: 2px; }}
-QStatusBar {{ background: {_('bg_darkest')}; border-top: 1px solid {_('border')}; font-size: 13px; color: {_('text_dim')}; }}
+QStatusBar {{ background: {_('bg_darkest')}; border-top: 1px solid {_('border')}; font-size: {scaled_px(13)}px; color: {_('text_dim')}; }}
 QTabWidget::pane {{ border: none; }}
 QTabBar::tab {{ background: transparent; color: {_('text_dim')}; padding: 8px 20px; border-bottom: 2px solid transparent; }}
 QTabBar::tab:hover {{ background: {_('bg_light')}; color: {_('text')}; }}

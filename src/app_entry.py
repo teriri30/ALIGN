@@ -146,9 +146,9 @@ def build_app_font():
     """全站字体：数字/英文 Times New Roman，中文回退微软雅黑。"""
     from PySide6.QtGui import QFont
 
-    from pyside6_app.styles import FONT_FAMILIES, FONT_POINT_SIZE
+    from pyside6_app.styles import FONT_FAMILIES, FONT_POINT_SIZE, ui_scale
 
-    font = QFont(FONT_FAMILIES[0], FONT_POINT_SIZE)
+    font = QFont(FONT_FAMILIES[0], max(1, int(round(FONT_POINT_SIZE * ui_scale()))))
     if hasattr(font, "setFamilies"):
         font.setFamilies(list(FONT_FAMILIES))
     return font

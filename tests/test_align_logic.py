@@ -79,7 +79,7 @@ def test_task_export_action_routes_to_numbered_machine_txt(monkeypatch):
     calls = []
     monkeypatch.setattr(
         MainWindow,
-        "_on_export_machine_compatibility_path",
+        "_on_export_machine_route",
         lambda self: calls.append("compatibility"),
     )
     window = _window()
@@ -342,7 +342,7 @@ def test_workflow_separates_centerlines_from_path_planning():
     assert "高级设置" not in labels, "高级设置卡已撤掉，调头方式/禁行区并入路径规划"
     assert labels == [
         "影像导入", "田块圈选", "作物识别", "掩膜优化", "生成作业线",
-        "选择作业线", "路径规划", "模拟演示", "TXT路径导出",
+        "选择作业线", "路径规划", "模拟演示", "导出作业路线",
     ]
     assert centerline_generation_group["tasks"] == ["centerline_generate"]
     assert centerline_selection_group["tasks"] == ["centerline_select"]
@@ -2461,7 +2461,7 @@ def test_mask_overlay_draws_headland_and_uncertain_as_separate_layers(monkeypatc
     }
     calls = []
 
-    def fake_draw(mask, x=0, y=0, color=(120, 255, 140), max_dim=2200):
+    def fake_draw(mask, x=0, y=0, color=(120, 255, 140), max_dim=2200, alpha=115.0):
         calls.append((mask, color))
 
     monkeypatch.setattr(window.image_view.viewer, "draw_mask_overlay", fake_draw)

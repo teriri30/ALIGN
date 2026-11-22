@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QSlider, QComboBox, QToolButton, QStyle, QTreeWidget, QTreeWidgetItem,
     QAbstractItemView,
 )
-from pyside6_app.styles import COLORS, ui_font
+from pyside6_app.styles import COLORS, ui_font, scaled_px
 from pyside6_app.ui_icons import (
     point_icon, line_icon, area_icon, chevron_icon, plus_icon, minus_icon,
 )
@@ -49,9 +49,9 @@ DISPLAY_LAYER_KEYS = (
 
 def _scale_bar_font(point_size: int, weight=None) -> QFont:
     """比例尺/坐标这类纯数字文字：数字用 Times New Roman（新罗马）。"""
-    from pyside6_app.styles import FONT_FAMILIES
+    from pyside6_app.styles import FONT_FAMILIES, ui_scale
 
-    font = QFont(FONT_FAMILIES[0], point_size)
+    font = QFont(FONT_FAMILIES[0], max(1, int(round(point_size * ui_scale()))))
     if weight is not None:
         font.setWeight(weight)
     return font
@@ -770,8 +770,12 @@ class ImageViewer(QGraphicsView):
         self._scene.addItem(item)
         return self._register_overlay_item(item, layer=layer)
 
-    def draw_mask_overlay(self, mask, x=0, y=0, color=(120, 255, 140), max_dim=1400, layer=None):
-        """Draw a downsampled transparent mask overlay in image coordinates."""
+    def draw_mask_overlay(self, mask, x=0, y=0, color=(120, 255, 140), max_dim=4000, layer=None, alpha=115.0):
+        """Draw a downsampled transparent mask overlay in image coordinates.
+
+        alpha：掩膜像素的最大不透明度（0-255）。默认 115（约 45%），与历史
+        显示口径一致；界面「视图 → 掩膜不透明度」通过该参数下发。
+        """
         if mask is None or mask.size == 0:
             return None
         h, w = mask.shape[:2]
@@ -784,10 +788,11 @@ class ImageViewer(QGraphicsView):
         else:
             small = mask
             sh, sw = h, w
+        alpha_max = float(np.clip(alpha, 8.0, 255.0))
         alpha = np.clip(
-            small.astype(np.float32) * (115.0 / 255.0),
+            small.astype(np.float32) * (alpha_max / 255.0),
             0,
-            115,
+            alpha_max,
         ).astype(np.uint8)
         if not np.any(alpha):
             return None
@@ -802,6 +807,9 @@ class ImageViewer(QGraphicsView):
         item = QGraphicsPixmapItem(pix)
         item.setPos(float(x), float(y))
         item.setScale(float(w) / max(1.0, float(sw)))
+        # 叠加贴图默认是 FastTransformation（最近邻）：放大后掩膜边缘是硬方块
+        # 马赛克。底图用的是 SmoothTransformation，叠加层要跟它一致。
+        item.setTransformationMode(Qt.SmoothTransformation)
         item.setZValue(10)
         self._scene.addItem(item)
         return self._register_overlay_item(item, layer=layer)
@@ -940,7 +948,7 @@ class ImageViewerGroup(QWidget):
         return (
             f"QPushButton{{background:{COLORS['bg_light']};color:{COLORS['text']};"
             f"border:1px solid {COLORS['border']};border-radius:4px;"
-            f"padding:2px 4px;font-size:12px;min-height:20px;}}"
+            f"padding:2px 4px;font-size:{scaled_px(12)}px;min-height:20px;}}"
             f"QPushButton:hover{{background:{COLORS['bg_hover']};}}"
             f"QPushButton:pressed{{background:{COLORS['accent_bg']};}}"
         )
@@ -1129,7 +1137,7 @@ class ImageViewerGroup(QWidget):
 
         # 坐标
         self.lbl_coord = QLabel("x:0  y:0")
-        self.lbl_coord.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self.lbl_coord.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         tbar.addWidget(self.lbl_coord)
         tbar.addStretch()
 
@@ -1631,7 +1639,7 @@ class ImageViewerGroup(QWidget):
             self.display_toggle_button.setStyleSheet(
                 f"QToolButton{{background:{COLORS['bg_light']};color:{COLORS['text']};"
                 f"border:1px solid {COLORS['border']};border-radius:4px;"
-                f"padding:2px 4px;font-size:12px;min-height:20px;}}"
+                f"padding:2px 4px;font-size:{scaled_px(12)}px;min-height:20px;}}"
                 f"QToolButton:hover{{background:{COLORS['bg_hover']};}}"
             )
         if hasattr(self, 'display_layers_panel'):
@@ -1644,14 +1652,14 @@ class ImageViewerGroup(QWidget):
             for button in getattr(self, '_display_panel_buttons', []):
                 button.setStyleSheet(self._tb_btn_style())
         if hasattr(self, 'lbl_coord'):
-            self.lbl_coord.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+            self.lbl_coord.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         if hasattr(self, 'animation_bar'):
             self.animation_bar.setStyleSheet(
                 f"QWidget#animationBar{{background:{COLORS['bg_dark']};"
                 f"border-top:1px solid {COLORS['border']};}}"
             )
             self.anim_progress_label.setStyleSheet(
-                f"color:{COLORS['text_dim']};font-size:12px;"
+                f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;"
             )
         if hasattr(self, 'route_display_bar'):
             self.route_display_bar.setStyleSheet(
@@ -1659,7 +1667,7 @@ class ImageViewerGroup(QWidget):
                 f"border-top:1px solid {COLORS['border']};}}"
             )
             self.route_display_info_label.setStyleSheet(
-                f"color:{COLORS['text_dim']};font-size:12px;"
+                f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;"
             )
         # 更新 ImageViewer 背景
         if hasattr(self.viewer, '_scene'):

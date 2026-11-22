@@ -107,13 +107,18 @@ def test_route_info_theme_refresh_does_not_call_task_panel_methods():
 
     panel.refresh_theme()
 
-    assert panel._summary.text().startswith("预计碾压")
+    assert panel._summary.text().startswith("作物掩膜覆盖")
     assert "作业线 1" in panel._summary.toolTip()
     panel.deleteLater()
     app.processEvents()
 
 
-def test_route_info_uses_defined_rolling_metric_and_plain_forbidden_status():
+def test_route_info_hides_rolling_metric_and_uses_plain_forbidden_status():
+    """用户定案（2026-11-22）：界面不显示碾压率。
+
+    冠层掩膜随生育期外扩、不等于藏行区边界，用掩膜面积估算碾压口径不成立；
+    rolling_canopy_pct 仅保留在后端校验产物中，面板摘要与明细均不得显示。
+    """
     from pyside6_app.panels import RouteInfoPanel
 
     app = QApplication.instance() or QApplication([])
@@ -127,7 +132,10 @@ def test_route_info_uses_defined_rolling_metric_and_plain_forbidden_status():
     })
 
     summary = panel._summary.text()
-    assert "预计碾压 2.5%" in summary
+    tooltip = panel._summary.toolTip()
+    assert "碾压" not in summary
+    assert "碾压" not in tooltip
+    assert "2.5%" not in summary
     assert "17.0%" not in summary
     assert "禁行区 无侵入" in summary
     panel.deleteLater()

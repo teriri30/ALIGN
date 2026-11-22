@@ -8,7 +8,7 @@ from typing import Optional, List, Tuple
 import numpy as np
 import cv2
 from PySide6.QtCore import Qt, QThread, QTimer, Slot, QPointF
-from PySide6.QtGui import QAction, QKeySequence, QFont, QGuiApplication
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QFileDialog, QMessageBox, QStatusBar, QTabWidget, QLabel, QProgressBar,
@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
 from config import (
     Config,
     AppLogger,
+    ConfigValidationError,
     save_json_atomic,
+    validate_config,
     DEFAULT_HARVESTER_PARAMS,
     HARVESTER_PARAM_KEYS,
     HARVESTER_PARAM_SOURCE_LABELS,
@@ -47,12 +49,22 @@ from pyside6_app.event_handler import EventBridge
 from pyside6_app.dialogs import (
     HarvesterParamsDialog, ModelManagerDialog, SettingsDialog,
     ProjectLogDialog, ActionLogDialog, ReportDialog, DiagnosisDialog, LoadingProgress,
-    MachineRecommendationDialog,
+    MachineRecommendationDialog, RouteExportDialog, XingguangRoutePreviewDialog,
+    MachinePresetEditDialog, MachinePresetManagerDialog,
 )
 from pyside6_app.launcher import LauncherDialog
-from pyside6_app.styles import COLORS, ThemeManager, ThemeMode, THEMES, build_stylesheet
+from pyside6_app.styles import (
+    COLORS, ThemeManager, ThemeMode, THEMES, build_stylesheet,
+    FONT_FAMILIES, FONT_POINT_SIZE, set_ui_scale, ui_scale,
+)
 from pyside6_app.task_state import TASK_ORDER, TASK_LABELS, derive_task_statuses, rollback_summary
 from workflow import WorkflowUpdater, AnimationEngine
+from xingguang_export import XINGGUANG_WAYPOINT_MODE
+from harvester_presets import (
+    MACHINE_LABELS, MACHINE_PROTOCOLS, REFERENCE_PARAMETER_SOURCE,
+    SCAU_MACHINE, XINGGUANG_MACHINE, machine_for_strategy,
+    resolve_machine_presets, preset_label, preset_protocol, strategy_for_machine,
+)
 from project_log import ProjectJournal
 from task_lifecycle import admit_task_result, make_task_token
 from pyside6_app.project_session import cached_path_restore_plan, reset_project_state
@@ -95,13 +107,18 @@ class MainWindow(QMainWindow):
         self._theme_mgr.theme_changed.connect(self._on_theme_changed)
         self.apply_stylesheet()
         self.cfg = Config(); self.cfg.load()
+        # 界面缩放要在中央面板构建之前生效，面板字体/内联样式才会按倍率创建。
+        self._ui_scale_pct = self._read_ui_scale_pct()
+        if self._ui_scale_pct != 100:
+            set_ui_scale(self._ui_scale_pct / 100.0)
+            self._apply_app_font()
+            self.apply_stylesheet()
         self.state = AppState(); self.geo = GeoUtils()
         self._mask_processing_strength = MASK_PROCESSING_STRENGTH
         # 从 config.json 加载农机参数；缺项使用 Config 默认值补齐，避免默认参数被判定“不完整”。
-        self.state.harvester_params = self._effective_harvester_params({})
-        self.state.harvester_param_sources = self._default_harvester_param_sources(
-            self.state.harvester_params
-        )
+        self.state.machine_preset = SCAU_MACHINE
+        self.state.harvester_params, self.state.harvester_param_sources = self._load_harvester_preset(SCAU_MACHINE)
+        self.state.harvester_params_confirmed = self._has_custom_harvester_sources(self.state.harvester_param_sources)
         self.model_engine = ModelEngine()
         self._tif_rgb: Optional[np.ndarray] = None
         self._tif_path: Optional[str] = None
@@ -282,9 +299,47 @@ class MainWindow(QMainWindow):
                         value = float(value)
                     except (TypeError, ValueError):
                         continue
-                    if value > 0:
+                    if math.isfinite(value) and value > 0:
                         params[key] = value
         return params
+
+    def _load_harvester_preset(self, key):
+        """DECISION-075: unconfigured presets start from the effective legacy dimensions."""
+        preset = self.cfg.section("harvester_presets").get(key, {})
+        params = self._effective_harvester_params(preset.get("params"))
+        sources = self._normalise_harvester_param_sources(
+            params, preset.get("sources"),
+            fallback=REFERENCE_PARAMETER_SOURCE if key == XINGGUANG_MACHINE else "default",
+        )
+        return params, sources
+
+    def _save_harvester_preset(self, key, params, sources, label=None, protocol=None):
+        config_data = self.cfg.snapshot()
+        presets = config_data.setdefault("harvester_presets", {})
+        for preset_key in resolve_machine_presets(config_data.get("harvester_presets")):
+            if preset_key not in presets:
+                previous_params, previous_sources = self._load_harvester_preset(preset_key)
+                presets[preset_key] = {"params": previous_params, "sources": previous_sources}
+        entry = {"params": params, "sources": sources}
+        if label is not None:
+            entry["label"] = label
+        if protocol is not None:
+            entry["protocol"] = protocol
+        existing = presets.get(key)
+        if isinstance(existing, dict):
+            entry.setdefault("label", existing.get("label"))
+            entry.setdefault("protocol", existing.get("protocol"))
+            entry = {k: v for k, v in entry.items() if v is not None}
+        presets[key] = entry
+        if key == SCAU_MACHINE:
+            config_data.setdefault("harvester", {}).update(params)
+        config_data = validate_config(config_data)
+        save_json_atomic(self.cfg.config_path(), config_data)
+        self.cfg.replace(config_data)
+
+    @staticmethod
+    def _has_custom_harvester_sources(sources):
+        return any(source in {"user_entered", "user_measured", "recommended"} for source in sources.values())
 
     def _desktop_path_planning_runtime_config(self, harvester=None):
         """Return the runtime overrides shared by planning and export checks.
@@ -297,7 +352,7 @@ class MainWindow(QMainWindow):
         must not bring back adjacent-row execution.
         """
         params = self._effective_harvester_params(
-            harvester if isinstance(harvester, dict) else {}
+            harvester if isinstance(harvester, dict) else self.state.harvester_params
         )
         turn_strategy = str(
             getattr(self.state, "turn_strategy", "auto") or "auto"
@@ -306,7 +361,8 @@ class MainWindow(QMainWindow):
             "min_turn_radius_m": float(params["turn_radius_m"]),
             "turn_strategy": turn_strategy,
             "service_point_mode": "reference_only",
-            "include_route_finish_extension": True,
+            "include_route_finish_extension": turn_strategy != XINGGUANG_WAYPOINT_MODE,
+            "headland_turn_extension_m": float(self.cfg.HEADLAND_TURN_EXTENSION_M),
             "forbidden_mask_confirmed": bool(
                 getattr(self.state, "forbidden_regions_confirmed", False)
             ),
@@ -406,11 +462,16 @@ class MainWindow(QMainWindow):
         new_colors = dict(self._theme_mgr.colors())
         _styles.COLORS.clear()
         _styles.COLORS.update(new_colors)
+        self._refresh_chrome()
+        self._log.info(f"主题切换: {theme}")
+
+    def _refresh_chrome(self):
+        """重建样式表并刷新所有面板内联样式（主题切换与界面缩放共用同一路径）。"""
         self.apply_stylesheet()
         # 刷新所有面板内联样式。
         self.task_panel.refresh_theme()
         self.top_toolbar.refresh_theme()
-        self.top_toolbar.update_theme_icon(theme)
+        self.top_toolbar.update_theme_icon(self._theme_mgr.current_theme())
         self.route_info.refresh_theme()
         self.log_panel.refresh_theme()
         strip = getattr(self, "status_strip", None)
@@ -420,7 +481,6 @@ class MainWindow(QMainWindow):
             v.refresh_theme()
         # 强制重绘。
         self.update()
-        self._log.info(f"主题切换: {theme}")
 
     def _build_menu(self):
         """菜单栏：每个功能只出现一次，按"文件 / 视图 / 工具 / 设置 / 帮助"归位。
@@ -452,8 +512,7 @@ class MainWindow(QMainWindow):
             export_menu, "TXT 作业路径（$PATH）…", None, self._on_export_path_format
         )
         self._add_action(
-            export_menu, "TXT 编号路径（001.txt、002.txt）…", None,
-            self._on_export_machine_compatibility_path,
+            export_menu, "作业路线（选择机具协议）…", None, self._on_export_machine_route,
         )
         export_menu.addSeparator()
         self._add_action(export_menu, "GeoJSON…", "Ctrl+E", self._on_export_geojson)
@@ -487,6 +546,35 @@ class MainWindow(QMainWindow):
         self._add_action(
             vm, "恢复图层默认显示", None, self._on_reset_display_layer_defaults
         )
+        vm.addSeparator()
+        # 界面缩放（100%/125%/150%）与掩膜不透明度：即点即生效，写入用户配置。
+        scale_menu = vm.addMenu("界面缩放")
+        self._ui_scale_actions = {}
+        scale_group = QActionGroup(self)
+        scale_group.setExclusive(True)
+        for pct in (100, 125, 150):
+            act = QAction(f"{pct}%", self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda _checked=False, _p=pct: self._on_ui_scale_action(_p)
+            )
+            scale_group.addAction(act)
+            scale_menu.addAction(act)
+            self._ui_scale_actions[pct] = act
+        opacity_menu = vm.addMenu("掩膜不透明度")
+        self._mask_opacity_actions = {}
+        opacity_group = QActionGroup(self)
+        opacity_group.setExclusive(True)
+        for value in (0.20, 0.30, 0.45, 0.60, 0.80):
+            act = QAction(f"{round(value * 100)}%", self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda _checked=False, _v=value: self._on_mask_opacity_action(_v)
+            )
+            opacity_group.addAction(act)
+            opacity_menu.addAction(act)
+            self._mask_opacity_actions[value] = act
+        self._sync_view_pref_checks()
         theme_menu = vm.addMenu("主题")
         self._add_action(theme_menu, "深色", None, lambda: self._set_theme_mode(ThemeMode.DARK))
         self._add_action(theme_menu, "浅色", None, lambda: self._set_theme_mode(ThemeMode.LIGHT))
@@ -869,14 +957,14 @@ class MainWindow(QMainWindow):
         tp.simulate_requested.connect(self._on_simulate_task_action)
         tp.params_requested.connect(self._on_params_dialog)
         tp.entry_exit_toggle.connect(self._on_toggle_entry_exit)
-        tp.export_machine_compatibility_requested.connect(
-            self._on_export_machine_compatibility_path
-        )
+        tp.export_machine_compatibility_requested.connect(self._on_export_machine_route)
         tp.export_csv_requested.connect(self._on_export_csv_geo)
         tp.export_img_requested.connect(self._on_export_img)
         tp.field_drawing_requested.connect(self._on_toggle_field_drawing)
         tp.model_changed.connect(self._on_model_combo_changed)
         tp.mask_strength_changed.connect(self._on_mask_strength_changed)
+        tp.machine_preset_changed.connect(self._on_machine_preset_changed)
+        tp.machine_manage_requested.connect(self._on_manage_machine_presets)
         tp.turn_strategy_changed.connect(self._on_turn_strategy_changed)
         tp.confirm_no_forbidden_requested.connect(self._on_confirm_no_forbidden)
         tp.draw_forbidden_requested.connect(self._on_toggle_forbidden_drawing)
@@ -1226,6 +1314,13 @@ class MainWindow(QMainWindow):
             "详细异常已写入项目日志。"
         )
 
+    def _report_background_error(self, msg, *, title=None):
+        info = self._classify_task_error(msg)
+        title = title or info["title"]
+        self.set_status_text(title, "error")
+        self.log_panel.error(f"{title}：{info['what']} 建议：{info['action']}")
+        self._log.error(f"{title}: {info['raw']}")
+
     @Slot(str)
     def _on_worker_error(self, msg):
         if getattr(self, '_task_cancel_requested', False):
@@ -1258,12 +1353,9 @@ class MainWindow(QMainWindow):
             self.btn_cancel_task.hide()
         self.top_toolbar.set_progress(0)
         self.top_toolbar.set_worker_cancel_visible(False)
-        title, message = self._task_error_message(msg)
-        self.set_status_text(title, "error")
-        self.log_panel.error(f"{title}: {msg[:300]}")
+        self._report_background_error(msg)
         if self._worker_thread:
             self._worker_thread.quit()
-        QMessageBox.warning(self, title, message)
 
     @Slot(dict)
     def _on_mask_worker_done(self, payload):
@@ -1644,6 +1736,12 @@ class MainWindow(QMainWindow):
         selection = dict(selection or {})
         selected = list(selection.get("selected_ids") or [])
         report = dict(selection)
+        if layout.get("centerline_source") == "confirmed_catalog":
+            _, previous_ids, previous_report = self._centerline_state_view()
+            report["selection_confirmed"] = (
+                previous_report.get("selection_confirmed") is True
+                and set(previous_ids) == set(selected)
+            )
         self.state.safe_update(
             centerline_catalog=dict(catalog),
             selected_centerline_ids=list(selected),
@@ -1684,6 +1782,7 @@ class MainWindow(QMainWindow):
         self.top_toolbar.set_worker_cancel_visible(False)
         path_result = self._store_path_result(result.get("path", {}), result)
         path_layout = path_result.get("layout") or {}
+        waypoint_mode = path_result.get("requested_strategy") == XINGGUANG_WAYPOINT_MODE
         self._apply_centerline_layout(path_layout)
         self._service_points_visible = True
         # The requested service points remain editable provenance inputs.  The
@@ -1713,7 +1812,11 @@ class MainWindow(QMainWindow):
             strip.set_step("第 7 步 · 路径规划")
             strip.set_phase("已生成", "ready")
             strip.set_hint("")
-            strip.set_metrics({"作业段": f"{tracks} 段", "转弯": f"{turns} 处"})
+            if waypoint_mode:
+                count = (path_result.get("validation") or {}).get("xingguang_waypoint_count")
+                strip.set_metrics({"作业段": f"{tracks} 段", "航点": str(count) if count is not None else "待校验"})
+            else:
+                strip.set_metrics({"作业段": f"{tracks} 段", "转弯": f"{turns} 处"})
         turn_assessment = path_result.get("turn_assessment") or {}
         service_points = turn_assessment.get("service_points") or {}
         if service_points.get("entry_reference_used"):
@@ -2157,11 +2260,23 @@ class MainWindow(QMainWindow):
                 not turn_strategy_user_selected
                 and saved_turn_strategy != "contour"
             )
+            restored_strategy = saved_turn_strategy if turn_strategy_user_selected else "contour"
+            presets = resolve_machine_presets(self.cfg.section("harvester_presets"))
+            saved_machine = str(saved.get("harvester_preset") or "")
+            machine_key = (
+                saved_machine if saved_machine in presets
+                else machine_for_strategy(restored_strategy, presets)
+            )
+            legacy_waypoint_params = (
+                preset_protocol(machine_key, presets) == "xingguang_json"
+                and saved_machine != machine_key
+            )
             path_restore = cached_path_restore_plan(
                 saved,
                 path_cache_valid=(
                     bool(payload.get("path_cache_valid"))
                     and not legacy_unconfirmed_turn
+                    and not legacy_waypoint_params
                 ),
             )
             restored_state = {
@@ -2212,22 +2327,25 @@ class MainWindow(QMainWindow):
             restored_state['turn_strategy_user_selected'] = (
                 turn_strategy_user_selected
             )
-            if not turn_strategy_user_selected:
-                restored_state['turn_strategy'] = "contour"
+            restored_state['turn_strategy'] = restored_strategy
+            restored_state['machine_preset'] = machine_key
+            preset_params, preset_sources = self._load_harvester_preset(machine_key)
             restored_state['harvester_params'] = self._effective_harvester_params(
-                saved.get('harvester_params') or {}
+                {**preset_params, **(saved.get('harvester_params') or {})}
             )
             restored_state['harvester_param_sources'] = (
                 self._normalise_harvester_param_sources(
                     restored_state['harvester_params'],
-                    saved.get('harvester_param_sources'),
+                    {} if legacy_waypoint_params else (
+                        saved.get('harvester_param_sources') if saved.get('harvester_params') else preset_sources
+                    ),
                     fallback=(
-                        "legacy_unverified"
-                        if saved.get('harvester_params')
-                        else "default"
+                        REFERENCE_PARAMETER_SOURCE if legacy_waypoint_params else "legacy_unverified"
                     ),
                 )
             )
+            if legacy_waypoint_params:
+                restored_state['harvester_params_confirmed'] = False
             self.state.safe_update(**restored_state)
             # Migrate the old canvas-selected work-band snapshot into the
             # canonical centerline checkbox contract before rendering it.
@@ -2852,7 +2970,7 @@ class MainWindow(QMainWindow):
             # TXT projection (001.txt, 002.txt, ...).  Research single-file
             # TXT and GeoJSON remain available through their explicit File
             # menu actions.
-            "EXPORT": self._on_export_machine_compatibility_path,
+            "EXPORT": self._on_export_machine_route,
             "SETTINGS": self._on_settings_dialog,
             "UNDO": self._on_undo,
             "REDO": self._on_redo,
@@ -3494,6 +3612,85 @@ class MainWindow(QMainWindow):
             "已恢复图层默认显示：%s" % ("、".join(visible) if visible else "全部收起")
         )
 
+    # ---------------------------------------------------------------- 界面偏好（缩放 / 掩膜不透明度）
+    def _read_ui_scale_pct(self):
+        try:
+            pct = int(self.cfg.section("ui").get("scale_pct", 100))
+        except (TypeError, ValueError):
+            pct = 100
+        return pct if pct in (100, 125, 150) else 100
+
+    def _read_mask_opacity(self):
+        """掩膜不透明度（0-1）。默认 0.45，与界面长期以来的显示口径一致。"""
+        try:
+            value = float(self.cfg.section("ui").get("mask_opacity", 0.45))
+        except (TypeError, ValueError):
+            value = 0.45
+        return min(1.0, max(0.05, value))
+
+    def _mask_overlay_alpha(self):
+        return 255.0 * self._read_mask_opacity()
+
+    def _sync_view_pref_checks(self):
+        pct = getattr(self, "_ui_scale_pct", 100)
+        for value, act in getattr(self, "_ui_scale_actions", {}).items():
+            act.setChecked(value == pct)
+        current = self._read_mask_opacity()
+        choices = list(getattr(self, "_mask_opacity_actions", {}))
+        best = min(choices, key=lambda v: abs(v - current), default=None)
+        for value, act in getattr(self, "_mask_opacity_actions", {}).items():
+            act.setChecked(value == best)
+
+    def _save_ui_pref(self, key, value):
+        try:
+            data = self.cfg.snapshot()
+            data.setdefault("ui", {})[key] = value
+            save_json_atomic(self.cfg.config_path(), data)
+            self.cfg.replace(data)
+        except Exception as exc:
+            self.log_panel.info(f"界面偏好保存失败: {exc}")
+
+    def _apply_app_font(self):
+        app = QApplication.instance()
+        if app is not None:
+            app.setFont(
+                QFont(FONT_FAMILIES[0], max(1, int(round(FONT_POINT_SIZE * ui_scale()))))
+            )
+
+    def _on_ui_scale_action(self, pct):
+        if pct == getattr(self, "_ui_scale_pct", 100):
+            self._sync_view_pref_checks()
+            return
+        self._ui_scale_pct = pct
+        set_ui_scale(pct / 100.0)
+        self._apply_app_font()
+        self._save_ui_pref("scale_pct", pct)
+        self._refresh_chrome()
+        self._sync_view_pref_checks()
+        self.log_panel.info(f"界面缩放: {pct}%（立即生效；个别刻度文字重启后跟随）")
+
+    def _on_mask_opacity_action(self, value):
+        self._save_ui_pref("mask_opacity", float(value))
+        self._sync_view_pref_checks()
+        self._redraw_mask_overlay_layers()
+        self.log_panel.info(f"掩膜不透明度: {round(value * 100)}%")
+
+    def _redraw_mask_overlay_layers(self):
+        """只重画掩膜类叠加层（不透明度在贴图生成时烘焙，改值需重画）。
+
+        图层的显示/隐藏状态存在 viewer._overlay_layer_visibility 里，
+        clear 只移除图项、不动可见性映射，重画时注册环节会自动恢复可见性。
+        """
+        viewer = getattr(getattr(self, "image_view", None), "viewer", None)
+        if viewer is None:
+            return
+        for name in ("raw_mask", "processed_mask", "headland_mask", "uncertain_residual"):
+            viewer.clear_overlay_layer(name)
+        raw = getattr(self.state, "mask_raw", None)
+        if isinstance(raw, np.ndarray):
+            self._draw_raw_mask_layer(viewer)
+        self._draw_processed_mask_layers(viewer)
+
     def _restore_visual_from_state(self):
         self.top_toolbar.refresh_actions(self.state)
         if self._sanitize_centerline_state_to_field():
@@ -3726,9 +3923,19 @@ class MainWindow(QMainWindow):
         statuses = derive_task_statuses(self.state, has_image=self._tif_rgb is not None)
         # DECISION-065：农机参数不再是步骤卡，规划卡里只显示实际参与规划的
         # 机具几何摘要（改参数走 设置 → 农机参数…）。
+        presets = self._machine_presets()
+        machine_key = getattr(self.state, "machine_preset", None)
+        if machine_key not in presets:
+            machine_key = machine_for_strategy(self.state.turn_strategy, presets)
+            self.state.machine_preset = machine_key
+        self.task_panel.set_machine_presets(presets, keep_key=machine_key)
+        self.task_panel.set_machine_preset(machine_key, presets)
+        self.task_panel.set_turn_strategy(self.state.turn_strategy)
+        self.top_toolbar.set_current_strategy(self.state.turn_strategy)
         self.task_panel.set_harvester_params(
             self.state.harvester_params,
             getattr(self.state, "harvester_params_confirmed", False),
+            temporary=REFERENCE_PARAMETER_SOURCE in self.state.harvester_param_sources.values(),
         )
         self.task_panel.apply_task_statuses(statuses)
         # ``derive_task_statuses`` intentionally knows only domain stages;
@@ -3743,7 +3950,7 @@ class MainWindow(QMainWindow):
                 "继续" if getattr(self.state, "anim_paused", False) else "暂停",
             )
 
-    def _invalidate_analysis_from(self, stage, reason=""):
+    def _invalidate_analysis_from(self, stage, reason="", *, keep_route_preview=True):
         """DECISION-007: invalidate every result derived from changed input.
 
         The dependency order is inference -> mask -> path -> simulation/export.
@@ -3754,7 +3961,13 @@ class MainWindow(QMainWindow):
         if stage not in {"inference", "mask", "path"}:
             raise ValueError(f"unknown invalidation stage: {stage}")
 
-        self._stash_stale_path_preview(reason)
+        had_route_display = bool(
+            self.state.auto_path_planned or self._stale_path_preview or self._machine_route_preview
+        )
+        if keep_route_preview:
+            self._stash_stale_path_preview(reason)
+        else:
+            self._stale_path_preview = None
         self._clear_machine_route_preview()
 
         updates = {}
@@ -3809,6 +4022,8 @@ class MainWindow(QMainWindow):
             path_points=[],
             path_status=[],
             path_geometry_modes=[],
+            anim_active=False,
+            anim_paused=False,
             simulation_done=False,
             export_done=False,
             last_total_path_m=0.0,
@@ -3823,6 +4038,8 @@ class MainWindow(QMainWindow):
             self._anim_timer.stop()
         self._anim_timer = None
         self._anim_engine = None
+        self._clear_anim_overlay()
+        self._dispose_harvester_item()
         self.image_view.set_animation_controls_visible(False)
         self.lbl_speed.clear()
         self.state.safe_update(**updates)
@@ -3837,7 +4054,14 @@ class MainWindow(QMainWindow):
             or getattr(self, "_forbidden_drawing", False)
             or int(getattr(self, "_route_drag_idx", -1) or -1) >= 0
         ):
-            self._repair_canvas_if_state_disagrees(where=f"invalidate:{stage}")
+            if stage == "path" and not keep_route_preview:
+                self.image_view.set_route_display_visible(False)
+                self._sync_display_layer_availability()
+                if had_route_display and self._tif_rgb is not None and not self._show_mask_before:
+                    self._refresh_centerline_selection_overlay()
+                    self._draw_service_points_overlay(clear_first=True)
+            else:
+                self._repair_canvas_if_state_disagrees(where=f"invalidate:{stage}")
         if reason:
             self.log_panel.info(f"已使下游结果失效：{reason}")
 
@@ -3879,10 +4103,59 @@ class MainWindow(QMainWindow):
         snapshot = self.cfg.update_section("path_planning", desired)
         save_json_atomic(self.cfg.config_path(), snapshot)
 
+    def _invalidate_machine_inputs(self, reason):
+        """DECISION-007/075: keep confirmed lines and service points; discard the old route."""
+        self._invalidate_analysis_from("path", reason, keep_route_preview=False)
+
+    def _machine_inputs_busy(self):
+        return bool(
+            self.state.plan_running
+            or self._active_centerline_token is not None
+            or self._active_cache_restore_token is not None
+            or self._has_background_worker()
+        )
+
+    def _on_machine_preset_changed(self, key):
+        """DECISION-075/076: apply the dimensions, route mode and protocol as one choice."""
+        presets = self._machine_presets()
+        previous_key = getattr(self.state, "machine_preset", None) or machine_for_strategy(
+            self.state.turn_strategy, presets
+        )
+        if key not in presets or self._machine_inputs_busy():
+            self._sync_task_statuses()
+            self.log_panel.warn("请等当前任务完成后再切换机具预设")
+            return
+        params, sources = self._load_harvester_preset(key)
+        previous = self._effective_harvester_params(self.state.harvester_params)
+        if key == previous_key and params == previous and sources == self.state.harvester_param_sources:
+            return
+        self._save_system_undo("切换机具预设")
+        self.state.machine_preset = key
+        if key != previous_key:
+            self.state.turn_strategy = strategy_for_machine(key, presets)
+            self.state.turn_strategy_user_selected = True
+        self.state.harvester_params = params
+        self.state.harvester_param_sources = sources
+        self.state.harvester_params_confirmed = self._has_custom_harvester_sources(sources)
+        self._invalidate_machine_inputs(f"已应用{preset_label(key, presets)}预设，请重新规划")
+        self._sync_task_statuses()
+        self.state._persist_history_restore("harvester_preset")
+
+    def _machine_presets(self):
+        """DECISION-076: 解析后的预设注册表（内置 + 用户自定义）。"""
+        return resolve_machine_presets(self.cfg.section("harvester_presets"))
+
     def _on_turn_strategy_changed(self, strategy_key):
         """DECISION-007: a new turn strategy invalidates the planned route."""
+        previous = getattr(self.state, "turn_strategy", None)
+        if previous == XINGGUANG_WAYPOINT_MODE or strategy_key == XINGGUANG_WAYPOINT_MODE:
+            return
+        if getattr(self.state, "plan_running", False):
+            self.task_panel.set_turn_strategy(previous)
+            self.log_panel.warn("请等当前规划完成后切换机具与路线模式")
+            return
         self.state.turn_strategy_user_selected = True
-        if strategy_key == getattr(self.state, 'turn_strategy', None):
+        if strategy_key == previous:
             self.state._persist_history_restore("turn_strategy")
             return
         self._save_system_undo("切换调头方式")
@@ -3902,18 +4175,21 @@ class MainWindow(QMainWindow):
         if had_path:
             self._invalidate_analysis_from(
                 "path",
-                f"调头方式已切换为 {labels.get(strategy_key, strategy_key)}，必须重新规划",
+                f"路线模式已切换为 {labels.get(strategy_key, strategy_key)}，请重新规划",
             )
         else:
             self.log_panel.info(f"调头方式: {labels.get(strategy_key, strategy_key)}")
         self.state._persist_history_restore("turn_strategy")
 
     def _on_turn_strategy_btn(self):
+        if self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+            self.log_panel.info("自研星光农机使用逐点直行，可在路径规划中切换机具预设")
+            return
         strategies = ["自动", "弓形", "半圆", "梨形", "鱼尾", "Alpha", "套圈收割"]
         keys = ["auto", "bow", "semicircle", "pear", "fishtail", "alpha", "contour"]
         cur_key = getattr(self.state, 'turn_strategy', 'auto')
         cur_idx = keys.index(cur_key) if cur_key in keys else 0
-        item, ok = QInputDialog.getItem(self, "转弯策略", "请选择转弯策略:", strategies, cur_idx, False)
+        item, ok = QInputDialog.getItem(self, "路线模式", "请选择路线模式", strategies, cur_idx, False)
         if ok and item:
             idx = strategies.index(item)
             self._on_turn_strategy_changed(keys[idx])
@@ -6599,7 +6875,9 @@ class MainWindow(QMainWindow):
                     float(entry_local[1]) + float(getattr(self.state, 'mask_offset_y', 0) or 0),
                 )
                 ppm = self.geo.pixels_per_meter(*ref_global) if self.geo.is_ready() else 1.0
-                approach_px = max(1.0, 1.0 * ppm)
+                # 1.5 m：必须严格大于星光 JSON 的 1 m 最小点距，否则建议起点
+                # 会让逐点直行路线在「起点 → 首个作业点」段直接被协议门禁拦下。
+                approach_px = max(1.0, 1.5 * ppm)
 
                 def extend(endpoint, neighbor):
                     direction = endpoint - neighbor
@@ -6890,9 +7168,7 @@ class MainWindow(QMainWindow):
         ep = getattr(self.state, 'entry_point', None)
         xp = getattr(self.state, 'exit_point', None)
         if not ep or not getattr(self.state, 'entry_point_locked', False):
-            self.log_panel.warn(
-                "请先设置并确认起点；终点会沿最终作业段自动延伸，卸粮点按需添加。"
-            )
+            self.log_panel.warn("请先设置并确认起点，再生成作业路线。")
             return
         if xp and not getattr(self.state, 'exit_point_locked', False):
             # Ignore stale auto-recommended end points restored from older
@@ -6933,6 +7209,8 @@ class MainWindow(QMainWindow):
             "已开始新的路径规划，本次结果提交前不保留旧路径",
         )
         path_config = self._desktop_path_planning_runtime_config(hp)
+        path_config["selected_centerline_ids"] = selected_ids
+        path_config["_confirmed_centerline_catalog"] = catalog
         self._active_plan_token = make_task_token(self.state, "plan")
         worker = PlanWorker(
             mask_result,
@@ -6951,7 +7229,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(5)
         self.task_panel.set_task_status("plan", "in_progress", 5)
         self.lbl_status.setText("路径规划中...")
-        if not self._start_background_worker(worker, "路径规划已开始：按所选转弯策略生成轨迹，田头碾压不参与策略选择。"):
+        if not self._start_background_worker(worker, "路径规划已开始，正在按所选路线模式生成轨迹。"):
             self.state.plan_running = False
             self.state.plan_progress = 0.0
             self.progress_bar.hide()
@@ -7057,7 +7335,7 @@ class MainWindow(QMainWindow):
                     else None,
                     fallback=(
                         "turn"
-                        if str(segment_type).startswith("turn")
+                        if str(segment_type).startswith("turn") and normalised.get("requested_strategy") != XINGGUANG_WAYPOINT_MODE
                         else "straight"
                     ),
                 )
@@ -7726,6 +8004,8 @@ class MainWindow(QMainWindow):
         path_result,
         geo_points,
         protocol_metadata=None,
+        *,
+        manifest_path=None,
     ):
         """DECISION-001: make a route inseparable from its audit evidence.
 
@@ -7814,11 +8094,7 @@ class MainWindow(QMainWindow):
             "sha256": self._sha256_file(output_path, use_cache=False),
             "point_count": len(geo_points),
             "coordinate_crs": "EPSG:4326",
-            "internal_path_reference_point": str(
-                (path_result.get("validation", {}) or {}).get(
-                    "footprint_reference_point", "track_contact_center"
-                )
-            ),
+            "internal_path_reference_point": self._export_reference_point(path_result),
             "footprint_model": str(
                 (path_result.get("validation", {}) or {}).get(
                     "footprint_model", "planar_rigid_footprint_v2"
@@ -7913,6 +8189,17 @@ class MainWindow(QMainWindow):
                 output_metadata["terminal_protocol_validated"] = False
                 output_metadata["machine_executable"] = False
             output_metadata["path_protocol"] = path_protocol
+        from xingguang_export import XINGGUANG_FORMAT
+
+        if output_format_upper == XINGGUANG_FORMAT:
+            output_metadata.update({
+                "path_protocol": self._manifest_jsonable(protocol_metadata or {}),
+                "preview_only": True,
+                "route_classification": "compatibility_preview",
+                "usage_restriction": "COMPATIBILITY_TEST_ONLY_MANUAL_REVIEW",
+                "terminal_protocol_validated": False,
+                "machine_executable": False,
+            })
         manifest = {
             "schema": 2,
             "application_version": str(build_info.get("version") or APP_VERSION),
@@ -7943,6 +8230,7 @@ class MainWindow(QMainWindow):
                 "mask_algorithm_version": diagnostics.get("algorithm_version"),
                 "mask_strength": diagnostics.get("strength", self._mask_processing_strength),
                 "fallback_pipeline": bool(diagnostics.get("fallback_pipeline", False)),
+                "harvester_preset": machine_for_strategy(self.state.turn_strategy),
                 "harvester_params": self._manifest_jsonable(
                     getattr(self.state, "harvester_params", {}) or {}
                 ),
@@ -8006,7 +8294,7 @@ class MainWindow(QMainWindow):
                 },
             },
         }
-        manifest_path = str(output_path) + ".manifest.json"
+        manifest_path = manifest_path or str(output_path) + ".manifest.json"
         try:
             save_json_atomic(manifest_path, manifest)
         except Exception:
@@ -8189,7 +8477,7 @@ class MainWindow(QMainWindow):
             auto_segments
         )
         control_geometry_modes = [
-            "straight" if int(status) == 1 else "turn"
+            "straight" if int(status) == 1 or self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE else "turn"
             for status in control_status
         ]
 
@@ -8261,6 +8549,7 @@ class MainWindow(QMainWindow):
         "fishtail": "鱼尾折返",
         "alpha": "紧凑 Alpha",
         "contour": "套圈收割",
+        XINGGUANG_WAYPOINT_MODE: "星光农机 · 逐点直行",
     }
 
     def _turn_strategy_label(self, path_result=None):
@@ -8283,7 +8572,6 @@ class MainWindow(QMainWindow):
         if total is not None: parts.append(f"总长 {self._fmt_metric(total)}")
         if turn is not None: parts.append(f"转弯 {self._fmt_metric(turn)}")
         if coverage is not None: parts.append(f"覆盖 {self._fmt_metric(coverage, '%')}")
-        if rolling is not None: parts.append(f"碾压 {self._fmt_metric(rolling, '%')}")
         self.log_panel.info("调头方式: " + " / ".join(parts))
 
     @staticmethod
@@ -8301,6 +8589,11 @@ class MainWindow(QMainWindow):
         turns_count = len(path_result.get("formal_turns", path_result.get("turns", []))) if turns_count is None else turns_count
         validation = path_result.get("validation", {}) or {}
         total = validation.get("total_length_m", path_result.get("total_length_m"))
+        if path_result.get("requested_strategy") == XINGGUANG_WAYPOINT_MODE:
+            issue = validation.get("xingguang_protocol_issue")
+            if issue:
+                return f"星光路线待调整。{issue}"
+            return f"星光逐点直行 · 作业段 {tracks_count} 段，航点 {validation.get('xingguang_waypoint_count', '待校验')} 个"
         if total is None:
             return f"路径已生成 · 作业段 {tracks_count} 段，转弯 {turns_count} 处。下一步：导出或模拟演示"
         return (
@@ -8437,21 +8730,17 @@ class MainWindow(QMainWindow):
     def _on_pipeline_error(self, msg):
         self.top_toolbar.set_progress(0)
         self.progress_bar.hide()
-        title, message = self._task_error_message(msg)
-        self.lbl_status.setText(title)
-        self.log_panel.error(f"{title}: {msg[:200]}")
+        self._report_background_error(msg)
         for tid in ("segment", "process", "plan"):
             w = self.task_panel._task_widgets.get(tid)
             if w and w._in_progress:
                 self.task_panel.set_task_status(tid, "failed", text="失败")
-        QMessageBox.critical(self, title, message)
 
     def _apply_mask_process_result(self, processed):
         mask = getattr(self.state, 'mask_raw', None)
         if processed is None:
-            self.log_panel.error("掩膜优化失败")
+            self._report_background_error("掩膜优化没有生成有效结果", title="掩膜优化失败")
             self.task_panel.set_task_status("process", "failed", text="失败")
-            QMessageBox.warning(self, "掩膜优化失败", "掩膜优化没有生成有效结果。\n\n请检查 作物识别结果或重新圈选田块后重试。")
             return
         processed_mask = processed.get("processed_mask", mask)
         wide_bands = processed.get("wide_bands", [])
@@ -9545,7 +9834,7 @@ class MainWindow(QMainWindow):
             return False
         viewer.begin_overlay_layer(layer)
         try:
-            viewer.draw_mask_overlay(mask, x, y, color=color)
+            viewer.draw_mask_overlay(mask, x, y, color=color, alpha=self._mask_overlay_alpha())
         finally:
             viewer.end_overlay_layer()
         return True
@@ -10248,6 +10537,13 @@ class MainWindow(QMainWindow):
                             width=3,
                             style=route_style,
                         )
+            if not stale_preview and self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+                waypoints = dict.fromkeys(
+                    point for segment in pr.get("full_path", []) for point in self._coerce_points(segment)
+                )
+                if len(waypoints) <= 1000:
+                    for point_x, point_y in waypoints:
+                        viewer.draw_circle(point_x, point_y, radius=3, color=(240, 200, 85))
             self._draw_route_finish_overlay(pr, stale_preview=stale_preview)
             if stale_preview:
                 label_point = None
@@ -10882,6 +11178,140 @@ class MainWindow(QMainWindow):
         stem, suffix = os.path.splitext(path)
         return path if suffix.lower() == ".txt" else f"{stem}.txt" if suffix else f"{path}.txt"
 
+    def _on_export_machine_route(self):
+        presets = self._machine_presets()
+        machine_key = getattr(self.state, "machine_preset", None)
+        if machine_key not in presets:
+            machine_key = machine_for_strategy(self.state.turn_strategy, presets)
+        protocol = preset_protocol(machine_key, presets)
+        dialog = RouteExportDialog(self, preferred_protocol=protocol)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.protocol() != protocol:
+            self._show_geo_export_error("作业路线", ValueError("请先在「机具预设」选择对应机具并重新规划"))
+            return
+        if dialog.protocol() == "path_txt":
+            self._on_export_machine_compatibility_path()
+        elif dialog.protocol() == "xingguang_json":
+            self._on_export_xingguang_route()
+
+    @staticmethod
+    def _export_reference_point(path_result):
+        return str((path_result.get("validation") or {}).get("footprint_reference_point", "track_contact_center"))
+
+    def _prepare_xingguang_export(self):
+        from path_planner import validate_machine_compatibility_geometry
+        from row_geometry import sanitize_field_polygon
+        from xingguang_export import prepare_xingguang_route
+
+        path_result, geo_points = self._geo_export_payload(formal=False)
+        validation = path_result.get("validation") or {}
+        waypoint_mode = self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE
+        if waypoint_mode and not path_result.get("manual_route_edited") and (
+            path_result.get("requested_strategy") != XINGGUANG_WAYPOINT_MODE
+        ):
+            raise ValueError("当前路线未按星光模式生成，请重新规划")
+        if path_result.get("manual_route_edited") and (
+            validation.get("manual_route_validated") is not True or validation.get("valid") is not True
+        ):
+            raise ValueError("请先在路线编辑器中验证人工路线并处理硬错误")
+        service_points = (path_result.get("turn_assessment") or {}).get("service_points") or {}
+        finish_route = service_points.get("exit_route") or {}
+        segment_types = path_result["segment_types"]
+        if (
+            not path_result.get("manual_route_edited")
+            and segment_types and segment_types[-1] == "exit"
+            and finish_route.get("mode") == "automatic_final_work_extension"
+        ):
+            raise ValueError("星光路线含为 TXT 生成的自动延伸段。请在路线编辑器中设置实际作业终点并验证路线。")
+        segments = []
+        start_index = 0
+        for segment in path_result["full_path"]:
+            end_index = start_index + len(segment)
+            segments.append(geo_points[start_index:end_index])
+            start_index = end_index
+        points = prepare_xingguang_route(
+            segments, segment_types, preserve_vertices=bool(path_result.get("manual_route_edited")),
+            waypoint_mode=waypoint_mode,
+        )
+        boundary = sanitize_field_polygon(self.state.field_boundary)
+        if boundary is None:
+            raise ValueError("请先确认有效田块边界，再导出星光作业路线")
+        geometry = validate_machine_compatibility_geometry(
+            points, field_polygon=boundary, forbidden_regions=self.state.forbidden_regions,
+        )
+        return path_result, points, boundary.tolist(), geometry
+
+    def _write_xingguang_export(self, path, path_result, points, geometry):
+        from pathlib import Path
+        from integrity_check import verify_manifest
+        from xingguang_export import XINGGUANG_FORMAT, write_xingguang_route
+
+        route_file = Path(path).resolve()
+        audit_dir = route_file.parent / ".align-audit"
+        audit_dir.mkdir(exist_ok=True)
+        manifest = audit_dir / (route_file.name + ".manifest.json")
+        coordinates = [(point["lon"], point["lat"]) for point in points]
+        with manifest.open("x", encoding="utf-8"):
+            pass
+        route_written = False
+        try:
+            exported = write_xingguang_route(route_file, coordinates)
+            route_written = True
+            records = [
+                dict(point, lon=longitude, lat=latitude)
+                for point, (longitude, latitude) in zip(points, exported, strict=True)
+            ]
+            self._write_export_manifest(
+                str(route_file), XINGGUANG_FORMAT, path_result, records,
+                protocol_metadata={
+                    "protocol_version": "1.0", "root_field": "points",
+                    "coordinate_order": ["longitude", "latitude"], "decimal_places": 10,
+                    "adjacent_distance_min_exclusive_m": 1.0,
+                    "route_geometry": "straight_segments_with_in_place_turns",
+                    "geometry_validation": geometry,
+                    "manual_route_validated": path_result.get("manual_route_validated") is True,
+                    "manual_route": path_result.get("manual_route"),
+                },
+                manifest_path=str(manifest),
+            )
+            errors = verify_manifest(manifest)
+            if errors:
+                raise ValueError("星光 JSON 回读校验失败：" + "；".join(errors))
+        except Exception:
+            if route_written:
+                route_file.unlink(missing_ok=True)
+            manifest.unlink(missing_ok=True)
+            raise
+        return str(manifest)
+
+    def _on_export_xingguang_route(self):
+        try:
+            result, preview_points, boundary, _geometry = self._prepare_xingguang_export()
+            reference_point = self._export_reference_point(result)
+            preview = XingguangRoutePreviewDialog(preview_points, boundary, self, reference_point=reference_point)
+            if preview.exec() != QDialog.DialogCode.Accepted:
+                return
+            default_name = f"作业路线_{datetime.date.today():%Y%m%d}.json"
+            path, _ = QFileDialog.getSaveFileName(self, "导出星光农机作业路线", default_name, "JSON (*.json)")
+            if not path:
+                return
+            if not os.path.splitext(path)[1]:
+                path += ".json"
+            path_result, points, current_boundary, geometry = self._prepare_xingguang_export()
+            if (
+                points != preview_points or current_boundary != boundary
+                or self._export_reference_point(path_result) != reference_point
+            ):
+                raise ValueError("路线、田块边界或取点基准已变化，请重新预览后导出")
+            manifest = self._write_xingguang_export(path, path_result, points, geometry)
+            self.log_panel.success(f"已导出星光 JSON V1.0：{path}。校验清单：{manifest}")
+            self.lbl_status.setText("星光农机作业路线导出完成")
+        except FileExistsError:
+            self._show_geo_export_error("星光 JSON", ValueError("文件或校验清单已存在，请选择新的独立目录"))
+        except Exception as exc:
+            self._show_geo_export_error("星光 JSON", exc)
+
     def _on_export_machine_compatibility_path(self):
         """Export the terminal-specific 0/1 PATH projection as numbered files."""
         try:
@@ -11400,7 +11830,15 @@ class MainWindow(QMainWindow):
         if self._worker_thread:
             self._worker_thread.quit()
     def _on_params_dialog(self):
-        """DECISION-007: changed machine footprint requires replanning."""
+        """DECISION-007/076: changed machine footprint requires replanning."""
+        if self._machine_inputs_busy():
+            self.log_panel.warn("请等当前任务完成后再编辑机具预设")
+            return
+        presets = self._machine_presets()
+        machine_key = getattr(self.state, "machine_preset", None)
+        if machine_key not in presets:
+            machine_key = machine_for_strategy(self.state.turn_strategy, presets)
+            self.state.machine_preset = machine_key
         mode = self._prompt_machine_parameter_mode()
         if mode == "custom":
             current = self._effective_harvester_params(
@@ -11408,16 +11846,120 @@ class MainWindow(QMainWindow):
             )
             # 参数来源继续保存在内部 provenance 中，但不再要求用户在
             # 参数窗口里重复选择；窗口只负责编辑物理数值。
-            dlg = HarvesterParamsDialog(current, self)
+            info = presets[machine_key]
+            dlg = MachinePresetEditDialog(
+                current, self, label=info["label"], protocol=info["protocol"],
+            )
+            dlg.setWindowTitle(f"{info['label']} · 编辑预设")
             if dlg.exec() == QDialog.Accepted:
+                label, protocol = dlg.get_identity()
                 values = dlg.get_params()
-                self._apply_harvester_params(values, "user_entered")
+                self._apply_harvester_params(
+                    values, "user_entered", identity=(label, protocol)
+                )
         elif mode == "recommend":
             self._show_machine_recommendation(None)
 
+    def _on_manage_machine_presets(self):
+        """DECISION-076: 预设管理——新增/编辑/删除，改动落盘并即时刷新下拉框。"""
+        if self._machine_inputs_busy():
+            self.log_panel.warn("请等当前任务完成后再管理机具预设")
+            return
+        presets = self._machine_presets()
+        dlg = MachinePresetManagerDialog(presets, self)
+        if dlg.exec() != QDialog.Accepted or not dlg.action:
+            return
+        action, key = dlg.action
+        if action == "add":
+            params = self._effective_harvester_params()
+            edit = MachinePresetEditDialog(params, self, label="", protocol="path_txt")
+            edit.setWindowTitle("新增机具预设")
+            if edit.exec() != QDialog.Accepted:
+                return
+            label, protocol = edit.get_identity()
+            new_key = self._next_custom_preset_key(presets)
+            try:
+                self._save_harvester_preset(
+                    new_key,
+                    self._effective_harvester_params(edit.get_params()),
+                    self._default_harvester_param_sources(
+                        self._effective_harvester_params(edit.get_params()),
+                        fallback="user_entered",
+                    ),
+                    label=label, protocol=protocol,
+                )
+            except (OSError, ConfigValidationError) as exc:
+                self.log_panel.warn(f"新增预设未保存：{exc}")
+                return
+            self.log_panel.success(f"已新增机具预设「{label}」")
+            self._on_machine_preset_changed(new_key)
+            return
+        if action == "edit":
+            info = presets[key]
+            params, _sources = self._load_harvester_preset(key)
+            edit = MachinePresetEditDialog(
+                params, self, label=info["label"], protocol=info["protocol"],
+            )
+            if edit.exec() != QDialog.Accepted:
+                return
+            label, protocol = edit.get_identity()
+            values = edit.get_params()
+            current_key = getattr(self.state, "machine_preset", None)
+            if key == current_key:
+                self._apply_harvester_params(values, "user_entered", identity=(label, protocol))
+            else:
+                try:
+                    params_full = self._effective_harvester_params(values)
+                    self._save_harvester_preset(
+                        key, params_full,
+                        self._default_harvester_param_sources(params_full, fallback="user_entered"),
+                        label=label, protocol=protocol,
+                    )
+                    self.log_panel.success(f"预设「{label}」已保存")
+                except (OSError, ConfigValidationError) as exc:
+                    self.log_panel.warn(f"预设未保存：{exc}")
+            self._sync_task_statuses()
+            return
+        if action == "delete":
+            self._delete_machine_preset(key)
+
+    def _next_custom_preset_key(self, presets):
+        from harvester_presets import CUSTOM_MACHINE_PREFIX
+
+        index = 1
+        while f"{CUSTOM_MACHINE_PREFIX}{index}" in presets:
+            index += 1
+        return f"{CUSTOM_MACHINE_PREFIX}{index}"
+
+    def _delete_machine_preset(self, key):
+        presets = self._machine_presets()
+        info = presets.get(key)
+        if not info or info.get("builtin"):
+            self.log_panel.warn("内置预设不可删除，可编辑名称、协议与尺寸")
+            return
+        config_data = self.cfg.snapshot()
+        config_data.get("harvester_presets", {}).pop(key, None)
+        try:
+            config_data = validate_config(config_data)
+            save_json_atomic(self.cfg.config_path(), config_data)
+            self.cfg.replace(config_data)
+        except (OSError, ConfigValidationError) as exc:
+            self.log_panel.warn(f"删除预设未保存：{exc}")
+            return
+        self.log_panel.success(f"已删除预设「{info['label']}」")
+        if getattr(self.state, "machine_preset", None) == key:
+            remaining = self._machine_presets()
+            self._on_machine_preset_changed(next(iter(remaining)))
+        else:
+            self._sync_task_statuses()
+
     def _prompt_machine_parameter_mode(self):
         box = QMessageBox(self)
-        box.setWindowTitle("农机尺寸配置")
+        presets = self._machine_presets()
+        machine_key = getattr(self.state, "machine_preset", None)
+        if machine_key not in presets:
+            machine_key = machine_for_strategy(self.state.turn_strategy, presets)
+        box.setWindowTitle(f"{preset_label(machine_key, presets)} · 尺寸配置")
         box.setIcon(QMessageBox.Question)
         box.setText(
             "请选择参数设置方式。智能推荐会根据处理后的宽窄行通道净宽和田头空间"
@@ -11435,21 +11977,26 @@ class MainWindow(QMainWindow):
             return "recommend"
         return ""
 
-    def _apply_harvester_params(self, values, source, *, require_cutter_offset=True):
+    def _apply_harvester_params(self, values, source, *, require_cutter_offset=True, identity=None):
+        if self._machine_inputs_busy():
+            self.log_panel.warn("请等当前任务完成后再保存机具预设")
+            return False
+        presets = self._machine_presets()
+        machine_key = getattr(self.state, "machine_preset", None)
+        if machine_key not in presets:
+            machine_key = machine_for_strategy(self.state.turn_strategy, presets)
+            self.state.machine_preset = machine_key
         values = dict(values or {})
         explicit_source = values.pop("_parameter_source", None)
         source_key = self._normalise_harvester_param_source(
             explicit_source or source
         )
         source_label = HARVESTER_PARAM_SOURCE_LABELS.get(source_key, source_key)
-        params = self._effective_harvester_params(values)
+        previous = self._effective_harvester_params(self.state.harvester_params)
+        params = self._effective_harvester_params({**previous, **values})
         if require_cutter_offset and not params.get("cutter_forward_offset_m"):
             self.log_panel.warn("农机参数不完整：割刀前置距离必须根据实际收获机测量，不能由系统推荐或推算。")
             return False
-        previous = self._effective_harvester_params(
-            getattr(self.state, "harvester_params", {}) or {}
-        )
-        current_raw = getattr(self.state, "harvester_params", {}) or {}
         previous_sources = self._normalise_harvester_param_sources(
             previous,
             getattr(self.state, "harvester_param_sources", {}) or {},
@@ -11458,65 +12005,65 @@ class MainWindow(QMainWindow):
             params,
             fallback=source_key,
         )
-        def differs(key):
-            before = previous.get(key)
-            after = params.get(key)
-            if before is None or after is None:
-                return before is not after
-            return abs(float(before) - float(after)) > 1e-9
-
-        def state_needs_sync():
-            if not isinstance(current_raw, dict):
-                return True
-            for key, after in params.items():
-                before = current_raw.get(key)
-                if before is None or after is None:
-                    if before is not after:
-                        return True
-                else:
-                    try:
-                        if abs(float(before) - float(after)) > 1e-9:
-                            return True
-                    except (TypeError, ValueError):
-                        if before != after:
-                            return True
-            return False
-
-        changed = any(differs(key) for key in params)
-        sources_changed = previous_sources != next_sources
-        if not changed:
-            if state_needs_sync() or sources_changed:
-                self.state.harvester_params = params
-                self.state.harvester_param_sources = next_sources
-                self.state.harvester_params_confirmed = True
-                self._sync_task_statuses()
-                self.log_panel.info(
-                    f"{source_label}农机参数与当前配置一致，已应用到当前任务；"
-                    f"来源已记录为{source_label}"
+        if any(
+            previous_source == REFERENCE_PARAMETER_SOURCE
+            for previous_source in previous_sources.values()
+        ):
+            for key, previous_source in previous_sources.items():
+                if key not in values or (
+                    previous_source == REFERENCE_PARAMETER_SOURCE
+                    and params[key] == previous[key] and source_key != "user_measured"
+                ):
+                    next_sources[key] = previous_source
+        identity = identity or ()
+        identity_changed = False
+        if len(identity) == 2:
+            label_value, protocol_value = identity
+            current_info = presets.get(machine_key, {})
+            identity_changed = (
+                label_value != current_info.get("label")
+                or protocol_value != current_info.get("protocol")
+            )
+        try:
+            preset_params, preset_sources = self._load_harvester_preset(machine_key)
+            preset_changed = (params, next_sources) != (preset_params, preset_sources)
+            recommendation_unchanged = source_key == "recommended" and params == preset_params
+            if (preset_changed and not recommendation_unchanged) or identity_changed:
+                self._save_harvester_preset(
+                    machine_key, params, next_sources,
+                    label=identity[0] if len(identity) == 2 else None,
+                    protocol=identity[1] if len(identity) == 2 else None,
                 )
-                return True
-            self.state.harvester_params_confirmed = True
-            self._sync_task_statuses()
-            self.log_panel.info(f"{source_label}农机参数与当前配置一致，已确认")
-            return True
-        self._save_system_undo("修改农机参数")
+        except (OSError, ConfigValidationError) as exc:
+            self.log_panel.warn(f"机具预设未保存：{exc}")
+            return False
+        inputs_changed = (
+            previous != params
+            or previous_sources != next_sources
+            or identity_changed
+        )
+        if inputs_changed:
+            self._save_system_undo("修改机具参数")
         self.state.harvester_params = params
         self.state.harvester_param_sources = next_sources
         self.state.harvester_params_confirmed = True
-        config_snapshot = self.cfg.update_section("harvester", params)
-        save_json_atomic(self.cfg.config_path(), config_snapshot)
-        if getattr(self.state, "auto_path_planned", False):
-            self._invalidate_analysis_from(
-                "path",
-                "农机物理参数已变化，旧路径足迹验证已经失效",
-            )
+        if identity_changed and len(identity) == 2:
+            # 协议变化 → 路线模式跟随新协议（DECISION-076）。
+            new_presets = self._machine_presets()
+            new_strategy = strategy_for_machine(machine_key, new_presets)
+            if new_strategy != self.state.turn_strategy:
+                self.state.turn_strategy = new_strategy
+                self.state.turn_strategy_user_selected = True
+        if inputs_changed:
+            self._invalidate_machine_inputs("农机参数或来源已变化，请重新规划")
         self._sync_task_statuses()
+        self.state._persist_history_restore("harvester_params")
         cutter_offset = params.get("cutter_forward_offset_m")
         cutter_offset_text = (
             f"{float(cutter_offset):.2f}m" if cutter_offset else "未设置"
         )
         self.log_panel.success(
-            f"{source_label}农机参数已保存: "
+            f"{preset_label(machine_key, self._machine_presets())}预设已保存: "
             f"割台={params['cutter_width_m']:.2f}m, "
             f"割刀前置={cutter_offset_text}, "
             f"履带={params['track_width_m']:.2f}m, "
@@ -11604,8 +12151,6 @@ class MainWindow(QMainWindow):
                 f"作物掩膜几何覆盖率: "
                 f"{validation['crop_mask_geometric_coverage_pct']:.1f}%"
             )
-        if "rolling_canopy_pct" in validation:
-            extra.append(f"预计碾压率: {validation['rolling_canopy_pct']:.1f}%")
         if "field_efficiency" in validation:
             extra.append(f"效率: {validation['field_efficiency']:.1f}%")
         if "crossing_count" in validation:
@@ -11852,6 +12397,9 @@ class MainWindow(QMainWindow):
         if first > last:
             return False
         target = self._normalise_route_geometry_mode(geometry_mode)
+        if target == "turn" and self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+            self.log_panel.info("星光模式按航点直连，可通过增删或移动航点调整路线。")
+            return False
         modes = self._route_edge_geometry_modes(
             points,
             getattr(self.state, "path_status", []) or [],
@@ -11995,6 +12543,12 @@ class MainWindow(QMainWindow):
             if points:
                 statuses.append(int(status))
             points.append(point)
+
+        if self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+            for segment in route_segments:
+                for point in self._coerce_points(segment.points):
+                    append_control_point(point, int(segment.segment_type == "work"))
+            return points, statuses
 
         def same_point(first, second):
             return math.hypot(
@@ -12354,6 +12908,8 @@ class MainWindow(QMainWindow):
         export projection untouched.
         """
         segments = list(control_segments or [])
+        if self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+            return segments
         if not segments:
             return []
         try:
@@ -12690,9 +13246,11 @@ class MainWindow(QMainWindow):
             detected_mask=detected_mask,
             planned_mask=planned_mask,
         )
-        minimum_observed_radius_m = self._manual_route_minimum_turn_radius_m(
-            local_path, segment_types, processed_mask
-        )
+        minimum_observed_radius_m = None
+        if st.turn_strategy != XINGGUANG_WAYPOINT_MODE:
+            minimum_observed_radius_m = self._manual_route_minimum_turn_radius_m(
+                local_path, segment_types, processed_mask
+            )
         validation["manual_minimum_observed_turn_radius_m"] = (
             minimum_observed_radius_m
         )
@@ -12747,7 +13305,7 @@ class MainWindow(QMainWindow):
         )
         if warnings:
             if st.auto_path_valid:
-                st.auto_path_desc += f"（{len(warnings)}个软提示：碾压率/覆盖率可优化）"
+                st.auto_path_desc += f"（{len(warnings)}个软提示：覆盖率可优化）"
         st.path_provenance = {}
         st.path_runtime = {
             "route_geometry_source": "manual_control_edit_validated"
@@ -12854,6 +13412,8 @@ class MainWindow(QMainWindow):
     def _route_edge_geometry_modes(self, points, statuses=None, modes=None):
         """Return one physical geometry mode for every control edge."""
         edge_count = max(0, len(points or []) - 1)
+        if self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
+            return ["straight"] * edge_count
         status_values = []
         for value in list(statuses or [])[:edge_count]:
             try:

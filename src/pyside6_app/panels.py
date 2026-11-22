@@ -10,8 +10,12 @@ from PySide6.QtWidgets import (
     QScrollArea, QFrame, QTextEdit, QToolButton, QMenu,
     QApplication, QCheckBox, QSizePolicy,
 )
-from pyside6_app.styles import COLORS, ui_font, FONT_FAMILY_CSS
+from pyside6_app.styles import COLORS, ui_font, scaled_px, FONT_FAMILY_CSS
 from pyside6_app.task_state import TASK_ORDER
+from harvester_presets import (
+    MACHINE_LABELS, MACHINE_PROTOCOLS, MACHINE_PROTOCOL_LABELS,
+    SCAU_MACHINE, XINGGUANG_MACHINE, XINGGUANG_WAYPOINT_MODE,
+)
 from pyside6_app.ui_icons import chevron_icon, check_icon
 from pyside6_app.ui_motion import (
     BACK_OUT, BobIcon, BreathingDot, ChevronToggle, ShimmerBar,
@@ -66,8 +70,8 @@ TASK_DEFS = [
     {"id": "simulate", "label": "模拟演示", "hint": "沿规划路径模拟农机运动，检验可行性。", "color": "#4C8C7C", "action": "演示"},
     {
         "id": "export",
-        "label": "TXT路径导出",
-        "hint": "按终端 $PATH 格式导出路径文件（001.txt、002.txt）；GeoJSON 在文件菜单单独导出。",
+        "label": "导出作业路线",
+        "hint": "选择目标机具协议，查看格式示例后导出。",
         "color": "#4484BE",
         "action": "导出",
     },
@@ -82,7 +86,7 @@ STEP_GROUPS = [
     {"label": "选择作业线", "tasks": ["centerline_select"]},
     {"label": "路径规划", "tasks": ["entry", "exit", "unload", "plan"]},
     {"label": "模拟演示", "tasks": ["simulate"]},
-    {"label": "TXT路径导出", "tasks": ["export"]},
+    {"label": "导出作业路线", "tasks": ["export"]},
 ]
 
 
@@ -128,7 +132,7 @@ class TaskRow(QWidget):
         # plus an accent tone: a separate chip overflowed the compact panel.
         self._label.setStyleSheet(
             f"color:{COLORS.get('text_accent', COLORS['text']) if self._optional else COLORS['text']};"
-            f"font-size:14px;"
+            f"font-size:{scaled_px(14)}px;"
         )
         self._label.setMinimumWidth(0)
         self._optional_tip = "选填步骤：可以跳过，但一旦设置会改变生成的路径结果"
@@ -139,14 +143,14 @@ class TaskRow(QWidget):
         self._status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._status.setMinimumWidth(0)
         self._status.setStyleSheet(
-            f"color:{COLORS['text_dim']};font-size:12px;"
+            f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;"
         )
 
         self._action_btn = SpringButton(task_def["action"])
         self._action_btn.setFixedSize(58, 28)
         self._action_btn.setStyleSheet(
             f"QPushButton{{background:{COLORS['accent']};color:{COLORS['on_accent']};"
-            f"border:none;border-radius:6px;font-size:13px;font-weight:600;padding:0;"
+            f"border:none;border-radius:6px;font-size:{scaled_px(13)}px;font-weight:600;padding:0;"
             f"}}"
             f"QPushButton:hover{{background:{COLORS['accent_hover']};}}"
         )
@@ -245,7 +249,7 @@ class TaskRow(QWidget):
         if self._flash:
             self._status.setText(self._flash)
             self._status.setStyleSheet(
-                f"color:{COLORS.get('orange', '#E8A33D')};font-size:12px;"
+                f"color:{COLORS.get('orange', '#E8A33D')};font-size:{scaled_px(12)}px;"
                 f"font-weight:600;"
             )
         else:
@@ -299,18 +303,18 @@ class TaskRow(QWidget):
         else:
             label_color = COLORS["text"]
         self._label.setStyleSheet(
-            f"color:{label_color};font-size:14px;"
+            f"color:{label_color};font-size:{scaled_px(14)}px;"
         )
         self._status_text = display_text
         if not self._flash:
             self._status.setText(display_text)
             self._status.setStyleSheet(
-                f"color:{color};font-size:12px;"
+                f"color:{color};font-size:{scaled_px(12)}px;"
             )
         opacity = "1.0" if enabled else "0.55"
         self._action_btn.setStyleSheet(
             f"QPushButton{{background:{COLORS['accent']};color:{COLORS['on_accent']};"
-            f"border:none;border-radius:6px;font-size:13px;font-weight:600;padding:0;"
+            f"border:none;border-radius:6px;font-size:{scaled_px(13)}px;font-weight:600;padding:0;"
             f"}}"
             f"QPushButton:hover{{background:{COLORS['accent_hover']};}}"
             f"QPushButton:disabled{{background:{COLORS.get('bg_light', '#3A3A44')};"
@@ -331,18 +335,18 @@ class TaskRow(QWidget):
         else:
             color = COLORS.get('text_dim', '#8B909A')
         opacity = "1.0" if getattr(self, "_enabled_visual", True) else "0.55"
-        self._status.setStyleSheet(f"color:{color};font-size:12px;")
+        self._status.setStyleSheet(f"color:{color};font-size:{scaled_px(12)}px;")
         label_color = (
             COLORS.get("text_accent", COLORS["text"])
             if getattr(self, "_optional", False)
             else COLORS["text"]
         )
         self._label.setStyleSheet(
-            f"color:{label_color};font-size:14px;"
+            f"color:{label_color};font-size:{scaled_px(14)}px;"
         )
         self._action_btn.setStyleSheet(
             f"QPushButton{{background:{COLORS['accent']};color:{COLORS['on_accent']};"
-            f"border:none;border-radius:6px;font-size:13px;font-weight:600;padding:0;"
+            f"border:none;border-radius:6px;font-size:{scaled_px(13)}px;font-weight:600;padding:0;"
             f"}}"
             f"QPushButton:hover{{background:{COLORS['accent_hover']};}}"
             f"QPushButton:disabled{{background:{COLORS.get('bg_light', '#3A3A44')};"
@@ -395,7 +399,7 @@ class TaskRow(QWidget):
         return (
             f"QPushButton{{background:transparent;color:{COLORS['text_dim']};"
             f"border:1px solid {COLORS['border_light']};border-radius:6px;"
-            f"font-size:13px;font-weight:600;padding:0;}}"
+            f"font-size:{scaled_px(13)}px;font-weight:600;padding:0;}}"
             f"QPushButton:hover{{background:{COLORS['bg_hover']};color:{COLORS['text']};"
             f"border-color:{COLORS['accent']};}}"
             f"QPushButton:disabled{{color:{COLORS['btn_disabled_text']};"
@@ -432,7 +436,7 @@ class StepCard(QWidget):
         self._title = QLabel(title)
         self._title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._title.setFont(ui_font(10))
-        self._title.setStyleSheet(f"color:{COLORS['text']};font-size:14px;font-weight:600;")
+        self._title.setStyleSheet(f"color:{COLORS['text']};font-size:{scaled_px(14)}px;font-weight:600;")
         # Status dot on the header so a collapsed card still reports its state.
         self._status_dot = BreathingDot(8)
         self._status_dot.set_tone("idle", COLORS.get("border_light", "#334155"))
@@ -727,7 +731,7 @@ class StepCard(QWidget):
         self._refresh_key = key
         self._title.setStyleSheet(
             f"color:{COLORS['text_bright'] if active else COLORS['text']};"
-            f"font-size:14px;font-weight:{600 if active else 500};"
+            f"font-size:{scaled_px(14)}px;font-weight:{600 if active else 500};"
             f"")
         if done:
             border = COLORS.get("green", "#34D399")
@@ -909,11 +913,11 @@ class OptionalRowGroup(QWidget):
             f"#optionalGroupHeader:hover{{background:{COLORS.get('bg_hover', '#1B2433')};}}"
         )
         self._title.setStyleSheet(
-            f"color:{COLORS.get('text_dim', '#8B909A')};font-size:12px;"
+            f"color:{COLORS.get('text_dim', '#8B909A')};font-size:{scaled_px(12)}px;"
             f""
         )
         self._summary.setStyleSheet(
-            f"color:{COLORS.get('text_dim', '#8B909A')};font-size:11px;"
+            f"color:{COLORS.get('text_dim', '#8B909A')};font-size:{scaled_px(11)}px;"
             f""
         )
         self._toggle.setStyleSheet(
@@ -940,6 +944,8 @@ class TaskPanel(QWidget):
     field_drawing_requested = Signal()
     model_changed = Signal(str)
     mask_strength_changed = Signal(str)
+    machine_preset_changed = Signal(str)
+    machine_manage_requested = Signal()
     turn_strategy_changed = Signal(str)
     confirm_no_forbidden_requested = Signal()
     draw_forbidden_requested = Signal()
@@ -969,7 +975,7 @@ class TaskPanel(QWidget):
         lo = QVBoxLayout(self); lo.setContentsMargins(8, 10, 8, 10); lo.setSpacing(6)
         self._title = QLabel("任务清单")
         self._title.setFont(ui_font(12, QFont.Weight.DemiBold))
-        self._title.setStyleSheet(f"font-size:17px;font-weight:600;color:{COLORS['text_bright']};")
+        self._title.setStyleSheet(f"font-size:{scaled_px(17)}px;font-weight:600;color:{COLORS['text_bright']};")
         lo.addWidget(self._title)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.NoFrame)
         # DECISION-066：滚动条常驻，展开/收起卡片时卡片可用宽度不再跳变
@@ -999,13 +1005,13 @@ class TaskPanel(QWidget):
                     rows.extend(self._build_route_edit_rows())
                 if tid == "process":
                     self._mask_strength_label = QLabel("处理强度")
-                    self._mask_strength_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:13px;padding-left:8px;")
+                    self._mask_strength_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;padding-left:8px;")
                     self.mask_strength_value_label = QLabel("标准（固定）")
                     self.mask_strength_value_label.setToolTip(
                         "掩膜处理统一使用标准参数，保证不同任务的处理口径一致"
                     )
                     self.mask_strength_value_label.setStyleSheet(
-                        f"color:{COLORS['text']};font-size:13px;"
+                        f"color:{COLORS['text']};font-size:{scaled_px(13)}px;"
                         f"padding:4px 8px;border:1px solid {COLORS['border']};"
                         "border-radius:4px;"
                     )
@@ -1115,7 +1121,7 @@ class TaskPanel(QWidget):
         forbidden_layout.setSpacing(6)
         self.forbidden_status_label = QLabel("禁行区：未确认")
         self.forbidden_status_label.setStyleSheet(
-            f"color:{COLORS['orange']};font-size:13px;"
+            f"color:{COLORS['orange']};font-size:{scaled_px(13)}px;"
         )
         self.confirm_no_forbidden_btn = QPushButton("确认无")
         self.draw_forbidden_btn = QPushButton("绘制")
@@ -1134,29 +1140,51 @@ class TaskPanel(QWidget):
         forbidden_layout.addWidget(self.confirm_no_forbidden_btn)
         forbidden_layout.addWidget(self.draw_forbidden_btn)
         rows.append(forbidden_row)
+        machine_row = QWidget()
+        machine_layout = QHBoxLayout(machine_row)
+        machine_layout.setContentsMargins(8, 0, 8, 0)
+        machine_layout.setSpacing(6)
+        machine_label = QLabel("机具预设")
+        machine_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;")
+        self.machine_combo = ExplicitPopupComboBox()
+        self.machine_combo.setMinimumHeight(28)
+        self.machine_combo.setMinimumWidth(84)  # 紧凑栏内允许裁剪，加宽后自动展开
+        self.machine_combo.setToolTip("规划前选择。协议决定路线模式：编号 TXT 默认套圈转弯；JSON V1.0 按航点逐点直行。")
+        for key, name in MACHINE_LABELS.items():
+            self.machine_combo.addItem(name, key)
+        self.machine_combo.activated.connect(
+            lambda index: self.machine_preset_changed.emit(self.machine_combo.itemData(index))
+        )
+        machine_layout.addWidget(machine_label)
+        machine_layout.addWidget(self.machine_combo, 1)
+        self.machine_manage_btn = QPushButton("管理")
+        self.machine_manage_btn.setFixedWidth(40)
+        self.machine_manage_btn.setMinimumHeight(28)
+        self.machine_manage_btn.setStyleSheet(f"padding:2px 4px;font-size:{scaled_px(12)}px;")
+        self.machine_manage_btn.setToolTip("新增/编辑/删除机具预设（名称、作业协议、农机尺寸）")
+        self.machine_manage_btn.clicked.connect(self.machine_manage_requested.emit)
+        machine_layout.addWidget(self.machine_manage_btn)
+        self.machine_protocol_label = QLabel()
+        self.machine_protocol_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
+        machine_layout.addWidget(self.machine_protocol_label)
+        rows.append(machine_row)
         turn_row = QWidget()
         turn_layout = QHBoxLayout(turn_row)
         turn_layout.setContentsMargins(8, 0, 8, 0)
         turn_layout.setSpacing(6)
-        turn_label = QLabel("调头方式")
-        turn_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:13px;")
+        turn_label = QLabel("路线模式")
+        turn_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;")
         self.turn_combo = ExplicitPopupComboBox()
         self.turn_combo.setToolTip(
-            "点击展开后选择调头/转弯方式；未展开时滚轮只滚动面板，不会改策略"
+            "规划前选择。星光农机沿直线到达航点，在需要换向的航点原地转向。"
         )
         self.turn_combo.setMinimumHeight(28)
         self.turn_combo.setStyleSheet(
             f"QComboBox{{background:{COLORS['bg_light']};color:{COLORS['text']};"
             f"border:1px solid {COLORS['border']};border-radius:4px;padding:4px 8px;}}"
         )
-        # DECISION-016: contour is an auditable pass-order strategy.
-        # 套圈收割为默认策略（置于首位）。
-        for label, key in [
-            ("套圈收割", "contour"), ("自动推荐", "auto"),
-            ("弓形调头", "bow"), ("半圆调头", "semicircle"),
-            ("梨形调头", "pear"), ("鱼尾折返", "fishtail"), ("紧凑 Alpha", "alpha"),
-        ]:
-            self.turn_combo.addItem(label, key)
+        self.machine_combo.setStyleSheet(self.turn_combo.styleSheet())
+        self.set_machine_preset(SCAU_MACHINE)
         # Only an explicit popup selection may change this
         # scientific input. Programmatic synchronisation and a
         # closed-combo wheel event must stay silent.
@@ -1165,11 +1193,12 @@ class TaskPanel(QWidget):
         turn_layout.addWidget(self.turn_combo, 1)
         rows.append(turn_row)
         self.params_summary_label = _ClickableLabel("农机参数：读取中")
+        self.params_summary_label.setWordWrap(True)
         self.params_summary_label.setToolTip(
             "实际参与规划的机具几何；点击或在 设置 → 农机参数…（Ctrl+P）修改"
         )
         self.params_summary_label.setStyleSheet(
-            f"color:{COLORS['text_dim']};font-size:12px;padding-left:8px;"
+            f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;padding-left:8px;"
         )
         self.params_summary_label.clicked.connect(self.params_requested.emit)
         rows.append(self.params_summary_label)
@@ -1244,7 +1273,7 @@ class TaskPanel(QWidget):
         rows.append(self.route_edit_action_row)
         return rows
 
-    def set_harvester_params(self, params, confirmed=False):
+    def set_harvester_params(self, params, confirmed=False, *, temporary=False):
         """把实际参与规划的机具几何显示成一行只读摘要。
 
         DECISION-065：农机参数不再占一个步骤卡位——默认值可用，确认与否只影响
@@ -1262,7 +1291,7 @@ class TaskPanel(QWidget):
             _fmt("cutter_width_m"),
             _fmt("track_width_m"),
             _fmt("track_gauge_m"),
-            "已确认" if confirmed else "默认值",
+            "暂用参数 · 待实测" if temporary else "已确认" if confirmed else "默认值",
         )
         label = getattr(self, "params_summary_label", None)
         if label is not None and label.text() != text:
@@ -1479,6 +1508,53 @@ class TaskPanel(QWidget):
         key = self.turn_combo.itemData(index) or "auto"
         self.turn_strategy_changed.emit(str(key))
 
+    def set_machine_presets(self, presets, keep_key=None):
+        """DECISION-076: 用解析后的预设注册表重填下拉框，尽量保留当前选择。"""
+        from harvester_presets import PROTOCOL_LABELS, preset_protocol
+
+        current = keep_key or self.machine_combo.currentData()
+        self.machine_combo.blockSignals(True)
+        self.machine_combo.clear()
+        for key, info in presets.items():
+            self.machine_combo.addItem(info["label"], key)
+        index = self.machine_combo.findData(current)
+        self.machine_combo.setCurrentIndex(max(0, index))
+        self.machine_combo.blockSignals(False)
+        self._machine_presets = dict(presets)
+        key = self.machine_combo.currentData()
+        if key is not None:
+            self.machine_protocol_label.setText(
+                PROTOCOL_LABELS[preset_protocol(key, self._machine_presets)]
+            )
+        return self.machine_combo.currentData()
+
+    def set_machine_preset(self, key, presets=None):
+        """DECISION-016/075/076: 按预设协议锁定路线模式（套圈优先、星光锁逐点直行）。"""
+        from harvester_presets import (
+            PROTOCOL_LABELS, preset_protocol, resolve_machine_presets,
+        )
+
+        presets = presets or getattr(self, "_machine_presets", None) or resolve_machine_presets(None)
+        self._machine_presets = dict(presets)
+        index = self.machine_combo.findData(key)
+        if index >= 0:
+            self.machine_combo.setCurrentIndex(index)
+        self.machine_protocol_label.setText(
+            PROTOCOL_LABELS[preset_protocol(key, presets)]
+        )
+        waypoint_mode = preset_protocol(key, presets) == "xingguang_json"
+        if self.turn_combo.count() and self.turn_combo.isEnabledTo(self) == (not waypoint_mode):
+            return
+        self.turn_combo.clear()
+        choices = [("逐点直行", XINGGUANG_WAYPOINT_MODE)] if waypoint_mode else [
+            ("套圈收割", "contour"), ("自动推荐", "auto"), ("弓形调头", "bow"),
+            ("半圆调头", "semicircle"), ("梨形调头", "pear"),
+            ("鱼尾折返", "fishtail"), ("紧凑 Alpha", "alpha"),
+        ]
+        for label, strategy in choices:
+            self.turn_combo.addItem(label, strategy)
+        self.turn_combo.setEnabled(not waypoint_mode)
+
     def set_turn_strategy(self, key):
         if not hasattr(self, 'turn_combo'):
             return
@@ -1515,7 +1591,7 @@ class TaskPanel(QWidget):
             color = COLORS["orange"]
         self.forbidden_status_label.setText(text)
         self.forbidden_status_label.setStyleSheet(
-            f"color:{color};font-size:13px;"
+            f"color:{color};font-size:{scaled_px(13)}px;"
         )
 
     def set_mask_diagnostic_available(self, available):
@@ -1568,13 +1644,13 @@ class TaskPanel(QWidget):
 
     def refresh_theme(self):
         self.setStyleSheet(f"background:{COLORS['bg']};")
-        self._title.setStyleSheet(f"font-size:17px;font-weight:600;color:{COLORS['text_bright']};")
+        self._title.setStyleSheet(f"font-size:{scaled_px(17)}px;font-weight:600;color:{COLORS['text_bright']};")
         combo_style = (
             f"QComboBox{{background:{COLORS['bg_light']};color:{COLORS['text']};"
             f"border:1px solid {COLORS['border']};border-radius:4px;padding:4px 8px;}}"
         )
         if hasattr(self, "_mask_strength_label"):
-            self._mask_strength_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:13px;padding-left:8px;")
+            self._mask_strength_label.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;padding-left:8px;")
         for combo_name in ("model_combo", "turn_combo"):
             combo = getattr(self, combo_name, None)
             if combo:
@@ -1690,15 +1766,15 @@ class RouteSegmentRow(QWidget):
             "turn_reverse": "#A85A5A", "turn_aux": "#8A6E9E", "entry": "#4F8790",
             "exit": "#6A7780", "unload": "#8C7353",
         }.get(self._segment_type, "#6A7780")
-        self._badge.setStyleSheet(f"background:{color};color:white;border-radius:2px;font-size:11px;")
-        self._label.setStyleSheet(f"color:{COLORS['text']};font-size:13px;")
+        self._badge.setStyleSheet(f"background:{color};color:white;border-radius:2px;font-size:{scaled_px(11)}px;")
+        self._label.setStyleSheet(f"color:{COLORS['text']};font-size:{scaled_px(13)}px;")
         if self._point_count is not None:
             self._point_count.setStyleSheet(
-                f"color:{COLORS['text_dim']};font-size:11px;"
+                f"color:{COLORS['text_dim']};font-size:{scaled_px(11)}px;"
             )
         if self._geometry is not None:
             self._geometry.setStyleSheet(
-                f"color:{COLORS['accent']};font-size:11px;"
+                f"color:{COLORS['accent']};font-size:{scaled_px(11)}px;"
             )
         self._dist.setFont(ui_font(9))
         self._dist.setStyleSheet(f"color:{COLORS['text_dim']};")
@@ -1911,7 +1987,7 @@ class CenterlineSelectionRow(QWidget):
         self._label = QLabel(label)
         self._label.setMinimumWidth(0)
         self._label.setStyleSheet(
-            f"font-size:13px;color:{COLORS['text']};"
+            f"font-size:{scaled_px(13)}px;color:{COLORS['text']};"
         )
         self._source = QLabel(source)
         self._source.setMinimumWidth(0)
@@ -1919,7 +1995,7 @@ class CenterlineSelectionRow(QWidget):
         self._source.setToolTip(raw_source)
         self._source.setVisible(bool(source))
         self._source.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_dim']};"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_dim']};"
         )
         lo.addWidget(self.checkbox)
         lo.addWidget(self._label, 1)
@@ -1958,10 +2034,10 @@ class CenterlineSelectionRow(QWidget):
 
     def refresh_theme(self):
         self._label.setStyleSheet(
-            f"font-size:13px;color:{COLORS['text']};"
+            f"font-size:{scaled_px(13)}px;color:{COLORS['text']};"
         )
         self._source.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_dim']};"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_dim']};"
         )
 
 
@@ -1982,7 +2058,7 @@ class CenterlineSelectionPanel(QWidget):
         header.setContentsMargins(0, 0, 0, 0)
         self._count_label = QLabel("已选择 0/0 条")
         self._count_label.setStyleSheet(
-            f"font-size:13px;color:{COLORS['text_accent']};"
+            f"font-size:{scaled_px(13)}px;color:{COLORS['text_accent']};"
         )
         header.addWidget(self._count_label)
         header.addStretch()
@@ -1993,7 +2069,7 @@ class CenterlineSelectionPanel(QWidget):
         )
         self._hint.setWordWrap(True)
         self._hint.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_accent']};"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_accent']};"
         )
         lo.addWidget(self._hint)
 
@@ -2010,7 +2086,7 @@ class CenterlineSelectionPanel(QWidget):
         self._empty_label = QLabel("尚未生成作业线，请先点击上一步“生成作业线”。")
         self._empty_label.setWordWrap(True)
         self._empty_label.setStyleSheet(
-            f"font-size:12px;color:{COLORS['text_dim']};"
+            f"font-size:{scaled_px(12)}px;color:{COLORS['text_dim']};"
         )
         lo.addWidget(self._empty_label)
         self.clear_centerline_selection()
@@ -2083,13 +2159,13 @@ class CenterlineSelectionPanel(QWidget):
 
     def refresh_theme(self):
         self._count_label.setStyleSheet(
-            f"font-size:13px;color:{COLORS['text_accent']};"
+            f"font-size:{scaled_px(13)}px;color:{COLORS['text_accent']};"
         )
         self._hint.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_accent']};"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_accent']};"
         )
         self._empty_label.setStyleSheet(
-            f"font-size:12px;color:{COLORS['text_dim']};"
+            f"font-size:{scaled_px(12)}px;color:{COLORS['text_dim']};"
         )
         self._container.setStyleSheet(f"background:{COLORS['bg']};")
         self._scroll.setStyleSheet(
@@ -2111,18 +2187,18 @@ class RouteInfoPanel(QWidget):
         self._build_ui()
     def _build_ui(self):
         lo = QVBoxLayout(self); lo.setContentsMargins(0,0,0,0); lo.setSpacing(0)
-        self._title_hdr = QLabel("路径结果"); self._title_hdr.setStyleSheet(f"font-size:14px;font-weight:600;color:{COLORS['text']};padding:8px 14px 2px;")
+        self._title_hdr = QLabel("路径结果"); self._title_hdr.setStyleSheet(f"font-size:{scaled_px(14)}px;font-weight:600;color:{COLORS['text']};padding:8px 14px 2px;")
         self._summary = QLabel("作业段 0 / 转弯段 0")
         self._summary.setWordWrap(True)
         self._summary.setMinimumWidth(0)
-        self._summary.setStyleSheet(f"font-size:12px;color:{COLORS['text_dim']};padding:2px 14px 4px;")
+        self._summary.setStyleSheet(f"font-size:{scaled_px(12)}px;color:{COLORS['text_dim']};padding:2px 14px 4px;")
         self._safety = QLabel("路径状态：未评估")
         self._safety.setWordWrap(True)
-        self._safety.setStyleSheet(f"font-size:12px;color:{COLORS['orange']};padding:2px 14px 6px;")
+        self._safety.setStyleSheet(f"font-size:{scaled_px(12)}px;color:{COLORS['orange']};padding:2px 14px 6px;")
         self._edit_hint = QLabel("单击联动画布｜右击编辑或验证｜拖动作业线排序")
         self._edit_hint.setWordWrap(True)
         self._edit_hint.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_accent']};padding:0 14px 6px;"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_accent']};padding:0 14px 6px;"
         )
         self._edit_hint.setVisible(False)
         lo.addWidget(self._title_hdr); lo.addWidget(self._summary); lo.addWidget(self._safety)
@@ -2130,7 +2206,7 @@ class RouteInfoPanel(QWidget):
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(QFrame.NoFrame)
         self._scroll = sc
         self._list_container = QWidget(); self._list_layout = QVBoxLayout(self._list_container); self._list_layout.setContentsMargins(8,0,8,0); self._list_layout.setSpacing(2)
-        self._empty_label = QLabel("尚无路径结果。"); self._empty_label.setStyleSheet(f"font-size:13px;color:{COLORS['text_dimmer']};padding:8px;")
+        self._empty_label = QLabel("尚无路径结果。"); self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dimmer']};padding:8px;")
         self._list_layout.addWidget(self._empty_label); self._list_layout.addStretch(); sc.setWidget(self._list_container); lo.addWidget(sc,1)
     def _clear_list(self):
         while self._list_layout.count():
@@ -2187,7 +2263,6 @@ class RouteInfoPanel(QWidget):
             "planned_target_geometric_coverage_pct",
             validation.get("crop_mask_geometric_coverage_pct"),
         )
-        rolling = validation.get("rolling_canopy_pct")
         outside = validation.get("track_outside_field_pct")
         forbidden = validation.get("track_forbidden_overlap_pct")
         efficiency = validation.get("field_efficiency_pct", validation.get("field_efficiency"))
@@ -2195,7 +2270,6 @@ class RouteInfoPanel(QWidget):
         if work > 0: detail_parts.append(f"作业 {work:.1f}m")
         if turn > 0: detail_parts.append(f"转弯 {turn:.1f}m")
         if coverage is not None: detail_parts.append(f"覆盖 {float(coverage):.1f}%")
-        if rolling is not None: detail_parts.append(f"碾压 {float(rolling):.1f}%")
         if efficiency is not None: detail_parts.append(f"效率 {float(efficiency):.1f}%")
         issues = validation.get("issues") or []
         if issues: detail_parts.append(f"风险 {len(issues)}处")
@@ -2205,8 +2279,9 @@ class RouteInfoPanel(QWidget):
             forbidden_text = "禁行区 无侵入"
         else:
             forbidden_text = f"禁行区 {float(forbidden):.1f}%"
+        # DECISION：面板不显示碾压率。冠层掩膜随生育期外扩，不等于藏行区边界，
+        # 用掩膜算碾压面积口径不成立（碾压效果唯一口径＝田间实测穴位碾压率）。
         main_parts = [
-            f"预计碾压 {float(rolling):.1f}%" if rolling is not None else "预计碾压 --",
             f"作物掩膜覆盖 {float(coverage):.1f}%" if coverage is not None else "作物掩膜覆盖 --",
             f"越界 {float(outside):.1f}%" if outside is not None else "越界 --",
             forbidden_text,
@@ -2329,13 +2404,13 @@ class RouteInfoPanel(QWidget):
         )
         self._scroll.viewport().setStyleSheet(f"background:{COLORS['bg']};")
         self._list_container.setStyleSheet(f"background:{COLORS['bg']};")
-        self._title_hdr.setStyleSheet(f"font-size:14px;font-weight:600;color:{COLORS['text']};padding:8px 14px 2px;")
-        self._summary.setStyleSheet(f"font-size:12px;color:{COLORS['text_dim']};padding:2px 14px 4px;")
-        self._safety.setStyleSheet(f"font-size:12px;color:{COLORS['orange']};padding:2px 14px 6px;")
+        self._title_hdr.setStyleSheet(f"font-size:{scaled_px(14)}px;font-weight:600;color:{COLORS['text']};padding:8px 14px 2px;")
+        self._summary.setStyleSheet(f"font-size:{scaled_px(12)}px;color:{COLORS['text_dim']};padding:2px 14px 4px;")
+        self._safety.setStyleSheet(f"font-size:{scaled_px(12)}px;color:{COLORS['orange']};padding:2px 14px 6px;")
         self._edit_hint.setStyleSheet(
-            f"font-size:11px;color:{COLORS['text_accent']};padding:0 14px 6px;"
+            f"font-size:{scaled_px(11)}px;color:{COLORS['text_accent']};padding:0 14px 6px;"
         )
-        self._empty_label.setStyleSheet(f"font-size:13px;color:{COLORS['text_dimmer']};padding:8px;")
+        self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dimmer']};padding:8px;")
         for row in self.findChildren(RouteSegmentRow):
             row.refresh_theme()
     @staticmethod
@@ -2389,11 +2464,11 @@ class LogPanel(QWidget):
 
     # ------------------------------------------------------------------ 主题
     def refresh_theme(self):
-        self._hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
-        self._chk_detail.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self._hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
+        self._chk_detail.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         self._btn_clear.setStyleSheet(
             f"QPushButton{{background:transparent;color:{COLORS['text_dim']};"
-            f"border:1px solid {COLORS['border']};border-radius:5px;padding:0 8px;font-size:12px;}}"
+            f"border:1px solid {COLORS['border']};border-radius:5px;padding:0 8px;font-size:{scaled_px(12)}px;}}"
             f"QPushButton:hover{{background:{COLORS['bg_hover']};color:{COLORS['text']};}}"
         )
         self.setStyleSheet(
@@ -2544,10 +2619,10 @@ class StatusStrip(QWidget):
         self.refresh_theme()
 
     def refresh_theme(self):
-        self.lbl_step.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self.lbl_step.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         self.lbl_phase.setStyleSheet(f"color:{COLORS['text']};")
-        self.lbl_hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
-        self.lbl_metrics.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self.lbl_hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
+        self.lbl_metrics.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         for sep in self._separators:
             sep.setStyleSheet(f"color:{COLORS['text_dim']};opacity:0.45;")
         self.set_tone(self._tone)
@@ -2583,7 +2658,7 @@ class StatusStrip(QWidget):
                 {"warn": "orange", "error": "red", "ready": "green"}.get(tone, "text_dim"),
                 COLORS["text_dim"],
             )
-            self.lbl_hint.setStyleSheet(f"color:{color};font-size:12px;")
+            self.lbl_hint.setStyleSheet(f"color:{color};font-size:{scaled_px(12)}px;")
 
     def set_metrics(self, items):
         """items: dict 或 [(label, value)]；空值自动省略。"""

@@ -1,16 +1,138 @@
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QPointF, QSize
+from PySide6.QtGui import QColor, QBrush, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QTextEdit, QListWidget, QListWidgetItem, QFormLayout, QDoubleSpinBox,
     QSpinBox, QDialogButtonBox, QTabWidget, QWidget, QFileDialog, QCheckBox,
-    QComboBox, QMessageBox
+    QComboBox, QMessageBox, QGraphicsScene, QGraphicsView, QLineEdit,
 )
-from pyside6_app.styles import COLORS
+from pyside6_app.styles import COLORS, scaled_px
 from pyside6_app.ui_tooltips import install_hover_tips
 from config import save_json_atomic, DEFAULT_HARVESTER_PARAMS
 from runtime_paths import user_config_path
 import device_runtime
 import os
+
+
+class RouteExportDialog(QDialog):
+    def __init__(self, parent=None, *, preferred_protocol="path_txt"):
+        super().__init__(parent)
+        from machine_path_format import MACHINE_COMPATIBILITY_INFM_LINE, MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE
+        from xingguang_export import ROUTE_FORMAT_SAMPLE, XINGGUANG_MAX_POINTS, format_xingguang_route
+
+        self.setWindowTitle("导出作业路线")
+        self.resize(560, 365)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("导出协议"))
+        self.protocol_select = QComboBox(self)
+        self.protocol_select.addItem("$PATH TXT（适用机具：华南农大星光农机）", "path_txt")
+        self.protocol_select.addItem("作业路线 JSON V1.0（适用机具：自研星光农机）", "xingguang_json")
+        self.protocol_select.setCurrentIndex(self.protocol_select.findData(preferred_protocol))
+        layout.addWidget(self.protocol_select)
+        txt_rows = [
+            f"$PATH,0,{index},{len(ROUTE_FORMAT_SAMPLE)},{latitude:.10f},{longitude:.10f},0,0,2*"
+            for index, (longitude, latitude) in enumerate(ROUTE_FORMAT_SAMPLE)
+        ]
+        self._examples = {
+            "path_txt": (
+                "001.txt", f"当前兼容格式。每卷最多 {MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE} 点，纬度在前，经度在后。",
+                "\n".join([*txt_rows, MACHINE_COMPATIBILITY_INFM_LINE]),
+            ),
+            "xingguang_json": (
+                "path.json", f"单个 JSON，最多 {XINGGUANG_MAX_POINTS} 个航点、1 MB。经度在前，纬度在后。",
+                format_xingguang_route(ROUTE_FORMAT_SAMPLE),
+            ),
+        }
+        self.description = QLabel(self)
+        self.description.setWordWrap(True)
+        layout.addWidget(self.description)
+        self.example_label = QLabel(self)
+        layout.addWidget(self.example_label)
+        self.example = QTextEdit(self)
+        self.example.setReadOnly(True)
+        self.example.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        layout.addWidget(self.example, 1)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("继续导出")
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self.protocol_select.currentIndexChanged.connect(self._update_example)
+        self._update_example()
+
+    def protocol(self):
+        return self.protocol_select.currentData()
+
+    def _update_example(self):
+        filename, description, content = self._examples[self.protocol()]
+        self.description.setText(description)
+        self.example_label.setText(f"格式示例 · {filename}")
+        self.example.setPlainText(content)
+
+
+class XingguangRoutePreviewDialog(QDialog):
+    def __init__(self, points, boundary, parent=None, *, reference_point):
+        super().__init__(parent)
+        self.setWindowTitle("星光农机路线预览")
+        self.resize(640, 440)
+        layout = QVBoxLayout(self)
+        summary = (
+            f"{len(points)} 个航点，{len(points) - 1} 条直线段。"
+            "绿色为起点，红色为终点，蓝点为中间航点。终端在折点处原地转向。"
+            f"\n起点 [{points[0]['lon']:.10f}, {points[0]['lat']:.10f}]"
+            f"\n终点 [{points[-1]['lon']:.10f}, {points[-1]['lat']:.10f}]"
+        )
+        description = QLabel(summary)
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        scene = QGraphicsScene(self)
+        if boundary:
+            boundary_pen = QPen(QColor("#7b8797"))
+            boundary_pen.setCosmetic(True)
+            scene.addPolygon(QPolygonF([QPointF(*point) for point in boundary]), boundary_pen)
+        route_pen = QPen(QColor("#277bd0"), 2.0)
+        route_pen.setCosmetic(True)
+        pixels = [(point["pixel_x"], point["pixel_y"]) for point in points]
+        for first, second in zip(pixels, pixels[1:]):
+            scene.addLine(*first, *second, route_pen)
+        for index, point in enumerate(pixels):
+            color = "#277bd0"
+            if index == 0:
+                color = "#159369"
+            elif index == len(points) - 1:
+                color = "#d04d4f"
+            dot = scene.addEllipse(-4, -4, 8, 8, QPen(Qt.PenStyle.NoPen), QBrush(QColor(color)))
+            dot.setFlag(dot.GraphicsItemFlag.ItemIgnoresTransformations)
+            dot.setPos(*point)
+            dot.setToolTip(f"航点 {index + 1}")
+        self.view = QGraphicsView(scene, self)
+        layout.addWidget(self.view, 1)
+        reference_label = "履带接地中心" if reference_point == "track_contact_center" else reference_point
+        reference = QLabel(f"本路线取点基准为{reference_label}。请与终端约定的机具参考点核对。")
+        reference.setTextFormat(Qt.TextFormat.PlainText)
+        reference.setWordWrap(True)
+        layout.addWidget(reference)
+        self.field_review = QCheckBox("已核对实际作业起止点、各转向点及机具参考点，路线无提前转向余量")
+        layout.addWidget(self.field_review)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setText("确认并保存")
+        save.setEnabled(False)
+        self.field_review.toggled.connect(save.setEnabled)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        extent = self.view.scene().itemsBoundingRect().adjusted(-4, -4, 4, 4)
+        self.view.fitInView(extent, Qt.AspectRatioMode.KeepAspectRatio)
 
 
 def _attach_hint(widget, text):
@@ -45,7 +167,7 @@ def _hint_row(form, label_text, widget, tip):
     mark = QLabel("ⓘ")
     mark.setToolTip(tip)
     mark.setStyleSheet(
-        f"color:{COLORS.get('text_dim', '#8B909A')};font-size:12px;"
+        f"color:{COLORS.get('text_dim', '#8B909A')};font-size:{scaled_px(12)}px;"
     )
     lay.addWidget(label)
     lay.addWidget(mark)
@@ -115,14 +237,14 @@ class LoadingProgress(QDialog):
         lo = QVBoxLayout(self)
         lo.setSpacing(12)
         self.lbl_message = QLabel(message)
-        self.lbl_message.setStyleSheet(f"font-size:14px;color:{COLORS['text']};")
+        self.lbl_message.setStyleSheet(f"font-size:{scaled_px(14)}px;color:{COLORS['text']};")
         lo.addWidget(self.lbl_message)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         lo.addWidget(self.progress)
         self.lbl_detail = QLabel("")
-        self.lbl_detail.setStyleSheet(f"font-size:12px;color:{COLORS['text_dim']};")
+        self.lbl_detail.setStyleSheet(f"font-size:{scaled_px(12)}px;color:{COLORS['text_dim']};")
         lo.addWidget(self.lbl_detail)
 
     def set_progress(self, val, detail=""):
@@ -203,10 +325,14 @@ class HarvesterParamsDialog(QDialog):
     def __init__(self, params=None, parent=None, source="user_entered"):
         super().__init__(parent)
         self.setWindowTitle("农机参数设置")
-        self.setFixedSize(460, 420)
+        # 不固定高度：10 个参数行（MachinePresetEditDialog 再加 2 行）在 420px
+        # 里放不下，layout 会压缩行高直到输入框垂直裁字（界面文字被切半行）。
+        # 只钉最小宽度，高度交给 adjustSize 按内容决定。
+        self.setMinimumWidth(460)
         self._params = params or {}
         self._source = str(source or "user_entered")
         self._build_ui()
+        self.adjustSize()
 
     def _spin(self, value, minimum, maximum, step):
         spin = QDoubleSpinBox()
@@ -215,6 +341,9 @@ class HarvesterParamsDialog(QDialog):
         spin.setSuffix(" m")
         spin.setValue(float(value))
         spin.setButtonSymbols(QDoubleSpinBox.UpDownArrows)
+        # 与预设名称（QLineEdit）/作业协议（QComboBox）行同高，否则一个表单里
+        # 两种行高，视觉上像有的行被挤扁。
+        spin.setMinimumHeight(30)
         return spin
 
     def _speed_spin(self, value):
@@ -230,7 +359,7 @@ class HarvesterParamsDialog(QDialog):
             "宽窄行中心线仍以掩膜/行带几何为准。"
         )
         lbl.setWordWrap(True)
-        lbl.setStyleSheet(f"color:{COLORS['text_dim']};font-size:13px;")
+        lbl.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;")
         lo.addWidget(lbl)
         fm = QFormLayout()
         fm.setSpacing(8)
@@ -329,6 +458,102 @@ class HarvesterParamsDialog(QDialog):
         super().accept()
 
 
+class MachinePresetEditDialog(HarvesterParamsDialog):
+    """DECISION-076: 预设编辑——名称 + 作业协议 + 农机尺寸。"""
+
+    def __init__(self, params=None, parent=None, *, label="", protocol="path_txt",
+                 lock_protocol=False):
+        self._initial_label = label
+        self._initial_protocol = protocol
+        self._lock_protocol = lock_protocol
+        super().__init__(params, parent, source="user_entered")
+        self.setWindowTitle("编辑机具预设")
+
+    def _build_ui(self):
+        super()._build_ui()
+        from harvester_presets import PROTOCOL_LABELS
+
+        lo = self.layout()
+        identity = QFormLayout()
+        identity.setSpacing(8)
+        self.label_edit = QLineEdit(self._initial_label)
+        self.label_edit.setMaxLength(24)
+        self.label_edit.setPlaceholderText("预设名称，如：星光 4LZ-6.0 实测版")
+        _hint_row(identity, "预设名称", self.label_edit,
+                  "预设名称：显示在「机具预设」下拉框里，1-24 个字符。")
+        self.protocol_combo = QComboBox()
+        for key, text in PROTOCOL_LABELS.items():
+            self.protocol_combo.addItem(text, key)
+        index = self.protocol_combo.findData(self._initial_protocol)
+        self.protocol_combo.setCurrentIndex(max(0, index))
+        self.protocol_combo.setEnabled(not self._lock_protocol)
+        _hint_row(identity, "作业协议", self.protocol_combo,
+                  "作业协议：决定导出格式与路线模式。\n编号 TXT：华南农大终端，套圈等转弯模式可选；\n"
+                  "JSON V1.0：自研星光终端，锁定逐点直行（端点原地转向）。")
+        lo.insertLayout(1, identity)
+
+    def get_identity(self):
+        return self.label_edit.text().strip(), self.protocol_combo.currentData()
+
+    def accept(self):
+        if not self.label_edit.text().strip():
+            QMessageBox.warning(self, "缺少预设名称", "请填写预设名称（1-24 个字符）。")
+            self.label_edit.setFocus()
+            return
+        super().accept()
+
+
+class MachinePresetManagerDialog(QDialog):
+    """DECISION-076: 预设管理——列表 + 新增/编辑/删除。内置预设不可删除。"""
+
+    def __init__(self, presets, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("管理机具预设")
+        self.setMinimumSize(420, 300)
+        self._presets = presets  # {key: {label, protocol, builtin}}
+        self.action = None       # ("add") / ("edit", key) / ("delete", key)
+        lo = QVBoxLayout(self)
+        hint = QLabel(
+            "内置预设可编辑不可删除；自定义预设可增删改。\n"
+            "删除或修改当前使用的预设后，需要重新规划路径。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
+        lo.addWidget(hint)
+        self.list = QListWidget()
+        from harvester_presets import PROTOCOL_LABELS
+        for key, info in presets.items():
+            tag = "内置" if info["builtin"] else "自定义"
+            item = QListWidgetItem(f"{info['label']}（{PROTOCOL_LABELS[info['protocol']]} · {tag}）")
+            item.setData(Qt.UserRole, key)
+            self.list.addItem(item)
+        self.list.setCurrentRow(0)
+        lo.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        for text, action in (("新增预设", "add"), ("编辑", "edit"), ("删除", "delete")):
+            btn = QPushButton(text)
+            btn.clicked.connect(lambda _=False, a=action: self._choose(a))
+            row.addWidget(btn)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.reject)
+        row.addWidget(close_btn)
+        lo.addLayout(row)
+        self.list.itemDoubleClicked.connect(lambda _item: self._choose("edit"))
+
+    def _choose(self, action):
+        key = None
+        item = self.list.currentItem()
+        if item is not None:
+            key = item.data(Qt.UserRole)
+        if action in {"edit", "delete"} and key is None:
+            return
+        if action == "delete" and self._presets.get(key, {}).get("builtin"):
+            QMessageBox.information(self, "内置预设", "内置预设不可删除，可编辑名称、协议与尺寸。")
+            return
+        self.action = (action, key) if action != "add" else ("add", None)
+        self.accept()
+
+
 class MachineRecommendationDialog(QDialog):
     def __init__(self, recommendation, parent=None):
         super().__init__(parent)
@@ -341,7 +566,7 @@ class MachineRecommendationDialog(QDialog):
         lo = QVBoxLayout(self)
         lo.setSpacing(10)
         title = QLabel(self._recommendation.get("title", "启发式农机参数候选"))
-        title.setStyleSheet(f"font-size:16px;font-weight:600;color:{COLORS['text_bright']};")
+        title.setStyleSheet(f"font-size:{scaled_px(16)}px;font-weight:600;color:{COLORS['text_bright']};")
         lo.addWidget(title)
 
         edit = QTextEdit()
@@ -413,15 +638,25 @@ class ModelImportDialog(QDialog):
         tip.setWordWrap(True)
         lo.addWidget(tip)
         self.list_widget = QListWidget()
+        # Qt 已知缺陷：应用样式表存在 QListWidget::item 规则时，多行条目文本
+        # （名称\n路径）会被渲染成单行并把换行处省略成"…"（无样式表则正常）。
+        # 绕行：条目本体只存数据、不画自带勾选框，显示与勾选全部交给两行文本的
+        # QCheckBox（setItemWidget）。条目尺寸要额外加上样式表 ::item 的
+        # padding（12px 水平 / 8px 垂直），否则行高不足会裁掉第二行。
         for model in self._models:
             name = _model_display_name(model)
             path = model.get("path", "")
-            item = QListWidgetItem(f"{name}\n{path}")
-            item.setToolTip(path)
+            item = QListWidgetItem()
             item.setData(Qt.UserRole, model)
+            item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
             checked = _is_preferred_model(model) or (not self._best_only and not _is_last_model(model))
-            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            box = QCheckBox(f"{name}\n{path}")
+            box.setChecked(checked)
+            box.setToolTip(path)
             self.list_widget.addItem(item)
+            self.list_widget.setItemWidget(item, box)
+            hint = box.sizeHint()
+            item.setSizeHint(QSize(hint.width() + 24, hint.height() + 16))
         lo.addWidget(self.list_widget, 1)
         row = QHBoxLayout()
         btn_all = QPushButton("全选")
@@ -436,14 +671,18 @@ class ModelImportDialog(QDialog):
         lo.addLayout(row)
 
     def _set_all(self, state):
+        checked = state == Qt.Checked
         for i in range(self.list_widget.count()):
-            self.list_widget.item(i).setCheckState(state)
+            box = self.list_widget.itemWidget(self.list_widget.item(i))
+            if box is not None:
+                box.setChecked(checked)
 
     def _accept_selected(self):
         self.selected_models = []
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
-            if item.checkState() == Qt.Checked:
+            box = self.list_widget.itemWidget(item)
+            if box is not None and box.isChecked():
                 self.selected_models.append(item.data(Qt.UserRole))
         self.accept()
 
@@ -452,7 +691,10 @@ class ModelManagerDialog(QDialog):
     def __init__(self, models, cur="", parent=None):
         super().__init__(parent)
         self.setWindowTitle("模型管理")
-        self.setFixedSize(500, 420)
+        # 高度随模型数量走：12 个内置模型在 420px 里放不全，最后一行会被
+        # 列表底边切成半行。钉最小尺寸 + 初始给足高度。
+        self.setMinimumSize(500, 420)
+        self.resize(500, 500)
         self._models = models or []
         self._current_path = cur or ""
         self.selected_path = None
@@ -557,6 +799,12 @@ class SettingsDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("确定")
         bb.button(QDialogButtonBox.Cancel).setText("取消")
+        btn_reset = bb.addButton("恢复默认", QDialogButtonBox.ResetRole)
+        btn_reset.setToolTip(
+            "全部设置项恢复为出厂默认值（按科研常用参数标定）。\n"
+            "恢复后点「确定」保存生效，点「取消」放弃。"
+        )
+        btn_reset.clicked.connect(self._reset_defaults)
         bb.accepted.connect(self._save)
         bb.rejected.connect(self.reject)
         lo.addWidget(bb)
@@ -571,14 +819,14 @@ class SettingsDialog(QDialog):
         lo.setContentsMargins(14, 14, 14, 10)
 
         self.lbl_device_head = QLabel("正在检测…")
-        self.lbl_device_head.setStyleSheet("font-size:15px;font-weight:600;")
+        self.lbl_device_head.setStyleSheet(f"font-size:{scaled_px(15)}px;font-weight:600;")
         self.lbl_device_head.setWordWrap(True)
         lo.addWidget(self.lbl_device_head)
 
         self.lbl_device_detail = QLabel("")
         self.lbl_device_detail.setWordWrap(True)
         self.lbl_device_detail.setMinimumHeight(34)  # 两行：torch/显卡信息容易顶到右边缘
-        self.lbl_device_detail.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self.lbl_device_detail.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         lo.addWidget(self.lbl_device_detail)
 
         row = QHBoxLayout()
@@ -615,7 +863,7 @@ class SettingsDialog(QDialog):
         # 预留三行高度：最长的提示（有 N 卡待启用）正好三行，给少了会裁掉后半句
         self.lbl_device_hint.setMinimumHeight(56)
         self.lbl_device_hint.setMaximumHeight(88)
-        self.lbl_device_hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;")
+        self.lbl_device_hint.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(12)}px;")
         lo.addWidget(self.lbl_device_hint)
         lo.addStretch(1)
 
@@ -891,6 +1139,28 @@ class SettingsDialog(QDialog):
         _hint_row(f, "端部收缩", self.spin_trim, self.spin_trim.toolTip())
         return w
 
+    def _reset_defaults(self):
+        """恢复默认：只把控件值重置为出厂默认，不直接写盘；点「确定」才生效。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("恢复默认设置")
+        box.setText("确定要把所有设置恢复为默认值吗？")
+        box.setInformativeText("恢复后点击「确定」保存生效，点击「取消」放弃。")
+        box.setIcon(QMessageBox.Question)
+        btn_yes = box.addButton("恢复默认", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not btn_yes:
+            return
+        # 默认值口径 = config.example.json / Config 属性默认值（科研常用参数）。
+        self.spin_conf.setValue(0.25)
+        self.spin_iou.setValue(0.45)
+        self.spin_tile.setValue(640)
+        self.spin_interval.setValue(0.5)
+        self.spin_buffer.setValue(3.0)
+        self.spin_gap.setValue(6.0)
+        self.spin_end_gap.setValue(0.35)
+        self.spin_trim.setValue(0.1)
+
     def _save(self):
         self._config.setdefault("model", {})["conf_threshold"] = self.spin_conf.value()
         self._config.setdefault("model", {})["iou_threshold"] = self.spin_iou.value()
@@ -977,5 +1247,11 @@ class DiagnosisDialog(QDialog):
         self.setWindowTitle("诊断信息")
         self.resize(520, 420)
         lo = QVBoxLayout(self)
-        edit = QTextEdit(); edit.setReadOnly(True); edit.setPlainText(str(data or ""))
+        edit = QTextEdit(); edit.setReadOnly(True)
+        # dict 逐键换行显示；str(dict) 裸 dump 会把所有键值挤成一团文字块。
+        if isinstance(data, dict):
+            text = "\n".join(f"{key}: {value}" for key, value in data.items())
+        else:
+            text = str(data or "")
+        edit.setPlainText(text)
         lo.addWidget(edit)
