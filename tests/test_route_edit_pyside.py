@@ -819,6 +819,147 @@ def test_empty_route_enters_two_click_work_line_creation_mode():
     window.close()
 
 
+def test_hand_draw_route_without_recognition_can_validate_and_export(tmp_path, monkeypatch):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtTest import QTest
+
+    from pyproj import Transformer
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from geo import GeoUtils
+    from integrity_check import verify_manifest
+    from provenance import file_sha256
+
+    source = tmp_path / "field.tif"
+    transform = from_origin(440000, 3380000, 1, 1)
+    image = np.zeros((220, 220, 3), dtype=np.uint8)
+    with rasterio.open(
+        source, "w", driver="GTiff", width=220, height=220, count=3,
+        dtype="uint8", crs="EPSG:32650", transform=transform,
+    ) as dataset:
+        dataset.write(image.transpose(2, 0, 1))
+    window = _window()
+    window.geo = GeoUtils()
+    window.geo.set_affine(
+        transform, Transformer.from_crs(32650, 4326, always_xy=True), source_crs=32650,
+    )
+    window._tif_path = str(source)
+    window.state.tif_path = str(source)
+    window.state.source_sha256 = file_sha256(source)
+    window._tif_rgb = image
+    window.image_view.set_image(image)
+    window.state.field_boundary = [(5, 5), (210, 5), (210, 210), (5, 210)]
+    window.state.forbidden_regions_confirmed = True
+    window.state.turn_strategy = "xingguang_waypoints"
+    window.show()
+    QApplication.processEvents()
+    viewer = window.image_view.viewer
+
+    def canvas_click(x, y):
+        position = viewer.mapFromScene(QPointF(x, y))
+        assert viewer.viewport().rect().contains(position)
+        QTest.mouseClick(viewer.viewport(), Qt.LeftButton, pos=position)
+
+    panel = window.task_panel
+    planning_card = next(card for card in panel._step_cards if panel.route_edit_btn in card._rows)
+    panel._on_card_toggled(panel._step_cards.index(planning_card))
+    QTest.qWait(planning_card._expand_duration + 20)
+    assert panel.route_edit_btn.isVisible() and panel.route_edit_btn.isEnabled()
+    QTest.mouseClick(panel.route_edit_btn, Qt.LeftButton)
+    assert panel.route_add_turn_btn.isVisible()
+    canvas_click(35, 50)
+    canvas_click(145, 50)
+    panel.route_add_turn_btn.click()
+    canvas_click(170, 65)
+    canvas_click(170, 85)
+    panel.route_add_work_btn.click()
+    canvas_click(145, 105)
+    canvas_click(35, 105)
+    assert window.state.path_status == [1, 0, 0, 0, 1]
+    assert [seg.segment_type for seg in window.state.auto_path] == ["work", "turn", "work"]
+    assert len(window.state.auto_path[1].points) == 4
+    assert window.state.mask_result is None
+    QTest.mouseClick(panel.route_add_work_btn, Qt.LeftButton)
+    assert window._route_edit_mode == "select"
+    QTest.mouseClick(panel.route_add_turn_btn, Qt.LeftButton)
+    QTest.keyClick(window, Qt.Key_Escape)
+    assert window._route_edit_mode == "select"
+    assert window.image_view.viewer.cursor().shape() == Qt.ArrowCursor
+
+    window.state.forbidden_regions = [[(90, 40), (110, 40), (110, 60), (90, 60)]]
+    panel.route_validate_btn.click()
+    assert window.state.path_validation["valid"] is False
+    assert any("禁行区" in issue for issue in window.state.path_validation["issues"])
+    window.state.forbidden_regions = []
+    panel.route_validate_btn.click()
+    validation = window.state.path_validation.copy()
+    assert validation["valid"] is True
+    assert validation["crop_mask_geometric_coverage_pct"] is None
+    assert validation["rolling_canopy_pct"] is None
+    panel.route_edit_btn.click()
+    assert not window._route_edit_active
+    assert window.state.path_validation == validation
+
+    result, points, _, geometry = window._prepare_xingguang_export()
+    assert len(points) == 6
+    monkeypatch.setenv("ALIGN_USER_DATA_DIR", str(tmp_path / "data"))
+    destination = tmp_path / "output"
+    destination.mkdir()
+    route = destination / "manual.json"
+    manifest = window._write_xingguang_export(route, result, points, geometry)
+    assert route.is_file()
+    assert list(destination.iterdir()) == [route]
+    assert verify_manifest(manifest, verify_sources=True) == []
+
+    import json
+    from pathlib import Path
+
+    manifest_path = Path(manifest)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["analysis"]["validation"].pop("crop_evidence_available")
+    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    assert verify_manifest(manifest) == [
+        "inference provenance record is missing", "mask provenance record is missing",
+    ]
+    window.close()
+
+
+def test_route_drag_uses_control_geometry_only_until_release(monkeypatch):
+    """DECISION-019: dragging updates the preview without rebuilding curves."""
+    window = _window()
+    window._route_edit_active = True
+    window.state.path_points = [(10.0, 20.0), (110.0, 20.0), (110.0, 50.0)]
+    window.state.path_status = [1, 0]
+    window._route_drag_idx = 1
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            window, "_simulation_segments_from_control_route",
+            lambda *_: pytest.fail("drag frame rebuilt the physical turn preview"),
+        )
+        window._on_viewer_mouse_moved(120.0, 27.0, 1)
+    assert window.state.path_points[1] == (120.0, 27.0)
+    assert any(item.pos().x() == 120.0 and item.pos().y() == 27.0
+               for item in window._route_edit_dynamic_items)
+    window._on_viewer_mouse_released(125.0, 28.0, 1)
+    assert window.state.path_points[1] == (125.0, 28.0)
+    window.close()
+
+
+def test_route_editor_appending_work_line_preserves_manual_turn_points():
+    """DECISION-019: append only adds the new connector and work edge."""
+    window = _window()
+    points = [(10, 10), (110, 10), (135, 40), (110, 70), (10, 70)]
+    window.state.path_points = points[:]
+    window.state.path_status = [1, 0, 0, 1]
+    window.state.path_geometry_modes = ["straight", "turn", "turn", "straight"]
+    assert window._route_edit_add_work_line((10, 120), (110, 120)) == 2
+    assert window.state.path_points == points + [(10, 120), (110, 120)]
+    assert window.state.path_status == [1, 0, 0, 1, 0, 1]
+    assert window.state.path_geometry_modes[:4] == ["straight", "turn", "turn", "straight"]
+    window.close()
+
+
 def test_manual_turn_point_insertion_keeps_exact_clicked_geometry():
     """DECISION-019: turn control points are free geometry, not line projection."""
     window = _window()
@@ -1411,7 +1552,7 @@ def test_manual_route_validation_reuses_planner_validator_and_records_source(mon
 
     monkeypatch.setattr("path_planner.validate_path", fake_validate_path)
     monkeypatch.setattr(
-        window, "_manual_route_minimum_turn_radius_m", lambda *_args: 1.2
+        window, "_manual_route_minimum_turn_radius_m", lambda *_args, **_kwargs: 1.2
     )
 
     validation = window._validate_manual_route()

@@ -1226,6 +1226,13 @@ class TaskPanel(QWidget):
         )
         route_edit_action_layout.setContentsMargins(8, 0, 8, 0)
         route_edit_action_layout.setSpacing(6)
+        self.route_add_work_btn = QPushButton("画作业线")
+        self.route_add_work_btn.setCheckable(True)
+        self.route_add_work_btn.setToolTip("按行驶方向依次点击起点和终点")
+        self.route_add_turn_btn = QPushButton("画转弯线")
+        self.route_add_turn_btn.setCheckable(True)
+        self.route_add_turn_btn.setToolTip("从路线末端按行驶顺序依次点击转弯航点")
+        self.route_validate_btn = QPushButton("验证路线")
         self.route_add_point_btn = QPushButton("新增点")
         self.route_add_point_btn.setCheckable(True)
         self.route_add_point_btn.setToolTip(
@@ -1240,6 +1247,9 @@ class TaskPanel(QWidget):
             "把当前选中的点—点连接切换为直线或曲线转弯；不改变作业语义"
         )
         for button in (
+            self.route_add_work_btn,
+            self.route_add_turn_btn,
+            self.route_validate_btn,
             self.route_add_point_btn,
             self.route_toggle_status_btn,
             self.route_toggle_geometry_btn,
@@ -1269,8 +1279,24 @@ class TaskPanel(QWidget):
         route_edit_action_layout.addWidget(
             self.route_toggle_geometry_btn, 1
         )
-        self.route_edit_action_row.setVisible(False)
-        rows.append(self.route_edit_action_row)
+        self.route_draw_row = QWidget()
+        draw_layout = QHBoxLayout(self.route_draw_row)
+        draw_layout.setContentsMargins(8, 0, 8, 0)
+        draw_layout.setSpacing(6)
+        for button, action in (
+            (self.route_add_work_btn, "add_work"),
+            (self.route_add_turn_btn, "add_turn"),
+            (self.route_validate_btn, "validate"),
+        ):
+            button.clicked.connect(
+                lambda checked=False, value=action: self.route_edit_tool_requested.emit(
+                    value if value == "validate" or checked else "select"
+                )
+            )
+            draw_layout.addWidget(button, 1)
+        self.route_draw_row.hide()
+        self.route_edit_action_row.hide()
+        rows.extend((self.route_draw_row, self.route_edit_action_row))
         return rows
 
     def set_harvester_params(self, params, confirmed=False, *, temporary=False):
@@ -1692,8 +1718,9 @@ class TaskPanel(QWidget):
             self.route_edit_btn.setText("完成编辑" if active else "编辑路线")
         if hasattr(self, "route_edit_action_row"):
             self.route_edit_action_row.setVisible(active)
-        if not active and hasattr(self, "route_add_point_btn"):
-            self.route_add_point_btn.setChecked(False)
+            self.route_draw_row.setVisible(active)
+        if not active:
+            self.set_route_edit_mode("select")
         for card in self._step_cards:
             if hasattr(self, "route_edit_btn") and self.route_edit_btn in getattr(
                 card, "_rows", []
@@ -1706,6 +1733,7 @@ class TaskPanel(QWidget):
         mapping = {
             "select": getattr(self, "route_select_btn", None),
             "add_work": getattr(self, "route_add_work_btn", None),
+            "add_turn": getattr(self, "route_add_turn_btn", None),
             "add_point": getattr(self, "route_add_point_btn", None),
         }
         for key, button in mapping.items():

@@ -3,7 +3,7 @@
 main_window.py - PySide6 主窗口。
 """
 import os, sys, time, json, math, threading, hashlib, datetime, shutil, tempfile
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Optional, List, Tuple
 import numpy as np
 import cv2
@@ -4262,20 +4262,26 @@ class MainWindow(QMainWindow):
             self._handle_calibration_release(x, y)
             return
         if self._route_edit_active and self._route_drag_work_index >= 0:
+            if button != 1:
+                return
+            self._move_route_work_drag(x, y)
             self._route_drag_work_index = -1
             self._route_drag_work_origin = None
             self._route_drag_work_points = None
             self._sync_auto_path_from_editable_route()
-            self._draw_route_edit_overlay()
+            self._draw_route_edit_dynamic_overlay(preview_segments=self.state.auto_path)
             self._update_route_edit_cursor(x, y)
             self.log_panel.info(
                 "整条作业线已平移；前后控制端点和相邻转弯已同步更新"
             )
             return
         if self._route_edit_active and self._route_drag_idx >= 0:
+            if button != 1:
+                return
+            self._route_edit_move_point(self._route_drag_idx, (x, y), save_undo=False)
             self._route_drag_idx = -1
             self._sync_auto_path_from_editable_route()
-            self._draw_route_edit_overlay()
+            self._draw_route_edit_dynamic_overlay(preview_segments=self.state.auto_path)
             self._update_route_edit_cursor(x, y)
             self.log_panel.info(
                 "路线端点已更新；相邻作业线与橙色调头弧线已重新衔接"
@@ -4289,6 +4295,20 @@ class MainWindow(QMainWindow):
     def _on_field_double_click(self, x, y):
         return
 
+    def _move_route_work_drag(self, x, y):
+        origin = self._route_drag_work_origin
+        original_points = self._route_drag_work_points
+        records = self._route_edit_work_records()
+        if origin is None or original_points is None or not 0 <= self._route_drag_work_index < len(records):
+            return
+        record = records[self._route_drag_work_index]
+        dx, dy = float(x) - origin[0], float(y) - origin[1]
+        points = list(original_points)
+        for index in range(record["node_start"], record["node_end"] + 1):
+            px, py = original_points[index]
+            points[index] = (px + dx, py + dy)
+        self.state.path_points = points
+
     def _on_viewer_mouse_moved(self, x, y, buttons):
         if (
             self._route_edit_active
@@ -4297,22 +4317,8 @@ class MainWindow(QMainWindow):
             and self._route_drag_work_origin is not None
             and self._route_drag_work_points is not None
         ):
-            records = self._route_edit_work_records()
-            if self._route_drag_work_index < len(records):
-                record = records[self._route_drag_work_index]
-                dx = float(x) - float(self._route_drag_work_origin[0])
-                dy = float(y) - float(self._route_drag_work_origin[1])
-                points = list(self._route_drag_work_points)
-                for node_index in range(
-                    record["node_start"], record["node_end"] + 1
-                ):
-                    source = self._route_drag_work_points[node_index]
-                    points[node_index] = (
-                        float(source[0]) + dx,
-                        float(source[1]) + dy,
-                    )
-                self.state.path_points = points
-                self._draw_route_edit_dynamic_overlay(lightweight=True)
+            self._move_route_work_drag(x, y)
+            self._draw_route_edit_dynamic_overlay(lightweight=True)
             return
         if self._route_edit_active and self._route_drag_idx >= 0 and (buttons & 1):
             self._route_edit_move_point(self._route_drag_idx, (x, y), save_undo=False)
@@ -11289,15 +11295,16 @@ class MainWindow(QMainWindow):
     def _write_xingguang_export(self, path, path_result, points, geometry):
         from pathlib import Path
         from integrity_check import verify_manifest
+        from runtime_paths import user_data_root
         from xingguang_export import XINGGUANG_FORMAT, write_xingguang_route
 
         route_file = Path(path).resolve()
-        audit_dir = route_file.parent / ".align-audit"
-        audit_dir.mkdir(exist_ok=True)
-        manifest = audit_dir / (route_file.name + ".manifest.json")
         coordinates = [(point["lon"], point["lat"]) for point in points]
-        with manifest.open("x", encoding="utf-8"):
-            pass
+        # DECISION-001/075: keep verified audit evidence outside the import folder.
+        audit_root = user_data_root() / "export-audit" / "xingguang"
+        audit_root.mkdir(parents=True, exist_ok=True)
+        audit_dir = Path(tempfile.mkdtemp(prefix="route-", dir=audit_root))
+        manifest = audit_dir / (route_file.name + ".manifest.json")
         route_written = False
         try:
             exported = write_xingguang_route(route_file, coordinates)
@@ -11326,6 +11333,7 @@ class MainWindow(QMainWindow):
             if route_written:
                 route_file.unlink(missing_ok=True)
             manifest.unlink(missing_ok=True)
+            audit_dir.rmdir()
             raise
         return str(manifest)
 
@@ -11349,10 +11357,10 @@ class MainWindow(QMainWindow):
             ):
                 raise ValueError("路线、田块边界或取点基准已变化，请重新预览后导出")
             manifest = self._write_xingguang_export(path, path_result, points, geometry)
-            self.log_panel.success(f"已导出星光 JSON V1.0：{path}。校验清单：{manifest}")
+            self.log_panel.success(f"已导出星光 JSON V1.0：{path}。校验清单已归档：{manifest}")
             self.lbl_status.setText("星光农机作业路线导出完成")
         except FileExistsError:
-            self._show_geo_export_error("星光 JSON", ValueError("文件或校验清单已存在，请选择新的独立目录"))
+            self._show_geo_export_error("星光 JSON", ValueError("路线文件已存在，请选择新的独立目录"))
         except Exception as exc:
             self._show_geo_export_error("星光 JSON", exc)
 
@@ -12245,8 +12253,8 @@ class MainWindow(QMainWindow):
             # control route as the current route.  The old pipeline snapshot
             # is only provenance for the automatically planned route and
             # must not overwrite the user's edits on exit.
-            self._sync_auto_path_from_editable_route()
             self._restore_visual_from_state()
+            self._sync_task_statuses()
             self.task_panel.set_route_editing_active(False)
             self.log_panel.info("已退出路线编辑")
             return
@@ -12276,6 +12284,7 @@ class MainWindow(QMainWindow):
         self._field_drawing = False
         self._sync_drawing_mode()
         self.task_panel.set_route_editing_active(True)
+        self.task_panel.set_route_edit_mode(self._route_edit_mode)
         self._refresh_route_edit_info_panel()
         self._draw_route_edit_overlay()
         self.log_panel.info(
@@ -12286,13 +12295,18 @@ class MainWindow(QMainWindow):
     def _on_route_edit_tool_requested(self, action):
         """DECISION-019: dispatch visible work-line editing operations."""
         action = str(action or "select")
-        if action in {"select", "add_work", "add_point"}:
+        if action in {"select", "add_work", "add_turn", "add_point"}:
             self._route_edit_mode = action
             self._route_new_line_start = None
+            if action == "add_work":
+                self.state.selected_type = None
+                self.state.selected_idx = -1
             self.task_panel.set_route_edit_mode(action)
+            self._sync_drawing_mode()
             labels = {
                 "select": "选择/拖动：点击端点自由移动，点击线段选择",
                 "add_work": "新增作业线：依次点击作业线起点和终点",
+                "add_turn": "画转弯线：从路线末端依次点击转弯航点",
                 "add_point": "添加控制点：在线段上插入，空白处从路线末端追加",
             }
             self.lbl_status.setText(labels[action])
@@ -12541,6 +12555,8 @@ class MainWindow(QMainWindow):
                 self.state.selected_type = "edge"
                 self.state.selected_idx = first
                 self._on_route_edit_tool_requested("add_work")
+                self.state.selected_type = "edge"
+                self.state.selected_idx = first
                 self.lbl_status.setText(
                     f"将在第 {work_index + 1} 条作业线后新增：请在画布依次点击起点和终点"
                 )
@@ -13237,20 +13253,33 @@ class MainWindow(QMainWindow):
         """
         self._sync_auto_path_from_editable_route()
         st = self.state
-        mask_result = getattr(st, "mask_result", None)
-        if not isinstance(mask_result, dict):
-            raise ValueError("缺少当前掩膜优化结果，不能验证人工路线")
+        mask_result = st.mask_result if isinstance(st.mask_result, dict) else {}
         processed_mask = mask_result.get("processed_mask")
-        if not isinstance(processed_mask, np.ndarray):
-            raise ValueError("缺少处理后作物掩膜，不能验证人工路线")
+        geometry_only = not isinstance(processed_mask, np.ndarray)
+        validation_state = st
+        if geometry_only:
+            from row_geometry import sanitize_field_polygon
+
+            if self._tif_rgb is None:
+                raise ValueError("请先导入影像")
+            if sanitize_field_polygon(st.field_boundary) is None:
+                raise ValueError("请先圈选有效田块边界，再验证手绘路线")
+            if not st.forbidden_regions_confirmed:
+                raise ValueError("请先绘制禁行区或确认无禁行区")
+            # The raster supplies pixel bounds only. It is not crop evidence.
+            processed_mask = np.zeros(self._tif_rgb.shape[:2], dtype=np.uint8)
+            mask_result = {}
+            validation_state = copy(st)
+            validation_state.mask_offset_x = 0
+            validation_state.mask_offset_y = 0
         if not self.geo.is_ready():
             raise ValueError("当前影像没有可靠地理配准，不能进行米制路线验证")
         simulation_segments = list(getattr(st, "auto_path", []) or [])
         if not simulation_segments:
             raise ValueError("当前没有人工路线")
 
-        offset_x = float(getattr(st, "mask_offset_x", 0) or 0)
-        offset_y = float(getattr(st, "mask_offset_y", 0) or 0)
+        offset_x = float(getattr(validation_state, "mask_offset_x", 0) or 0)
+        offset_y = float(getattr(validation_state, "mask_offset_y", 0) or 0)
         local_path = [
             [
                 (
@@ -13267,6 +13296,11 @@ class MainWindow(QMainWindow):
         ]
         if any(len(segment) < 2 for segment in local_path):
             raise ValueError("人工路线包含少于两个点的退化路径段")
+        if geometry_only:
+            height, width = processed_mask.shape
+            if any(not (0 <= x <= width - 1 and 0 <= y <= height - 1)
+                   for segment in local_path for x, y in segment):
+                raise ValueError("人工路线的航点超出影像范围")
 
         from path_planner import build_band_mask, validate_path
         from pyside6_app.workers import (
@@ -13276,12 +13310,12 @@ class MainWindow(QMainWindow):
 
         config = path_planning_config_snapshot()
         config = planning_config_with_mask_evidence(
-            config, mask_result, st, processed_mask.shape
+            config, mask_result, validation_state, processed_mask.shape
         )
         # Enable manual_edit_mode for severity classification
         config["manual_edit_mode"] = True
         wide_bands = list(mask_result.get("wide_bands") or [])
-        planned_mask = build_band_mask(processed_mask.shape, wide_bands)
+        planned_mask = None if geometry_only else build_band_mask(processed_mask.shape, wide_bands)
         detected_mask = (
             getattr(st, "inference_original_mask", None)
             if isinstance(getattr(st, "inference_original_mask", None), np.ndarray)
@@ -13297,17 +13331,26 @@ class MainWindow(QMainWindow):
             processed_mask,
             float(mask_result.get("main_angle", 0.0) or 0.0),
             geo=self.geo,
-            state=st,
+            state=validation_state,
             min_turn_radius_m=min_turn_radius_m,
             config=config,
             segment_types=segment_types,
-            detected_mask=detected_mask,
+            detected_mask=None if geometry_only else detected_mask,
             planned_mask=planned_mask,
         )
+        validation["crop_evidence_available"] = not geometry_only
+        if geometry_only:
+            for key in (
+                "rolling_canopy_pct", "rolling_body_pct", "rolling_headland_pct", "rolling_core_pct",
+                "crop_mask_geometric_coverage_pct", "planned_target_geometric_coverage_pct",
+                "detected_mask_geometric_coverage_pct", "physical_crop_rolling_area_m2",
+                "body_crop_area_m2", "headland_crop_area_m2", "canopy_crop_area_m2",
+            ):
+                validation[key] = None
         minimum_observed_radius_m = None
         if st.turn_strategy != XINGGUANG_WAYPOINT_MODE:
             minimum_observed_radius_m = self._manual_route_minimum_turn_radius_m(
-                local_path, segment_types, processed_mask
+                local_path, segment_types, processed_mask, state=validation_state
             )
         validation["manual_minimum_observed_turn_radius_m"] = (
             minimum_observed_radius_m
@@ -13359,7 +13402,8 @@ class MainWindow(QMainWindow):
         st.auto_path_valid = bool(validation.get("valid") is True)
         st.path_validation = dict(validation)
         st.auto_path_desc = (
-            "人工路线已按当前掩膜、农机、田界和禁行区完成几何验证"
+            ("手绘路线几何验证通过，缺少作物掩膜，未评估覆盖率和碾压率"
+             if geometry_only else "人工路线已按当前掩膜、农机、田界和禁行区完成几何验证")
             if st.auto_path_valid
             else "人工路线存在需要处理的硬错误（禁行区冲突/曲率不足；田界越界仅提醒）"
         )
@@ -13414,11 +13458,11 @@ class MainWindow(QMainWindow):
         return validation
 
     def _manual_route_minimum_turn_radius_m(self, full_path, segment_types,
-                                            processed_mask):
+                                            processed_mask, *, state=None):
         """Estimate the smallest circumradius across manual turn geometry."""
         try:
             from row_geometry import meters_per_pixel
-            mpp = float(meters_per_pixel(processed_mask, self.geo, self.state))
+            mpp = float(meters_per_pixel(processed_mask, self.geo, state or self.state))
         except (TypeError, ValueError, RuntimeError):
             return None
         if not math.isfinite(mpp) or mpp <= 0.0:
@@ -13659,6 +13703,22 @@ class MainWindow(QMainWindow):
         insert_index = max(0, min(len(lines), int(after_work_index) + 1))
         if save_undo:
             self.state.save_route_undo("新增作业线")
+        points = list(self.state.path_points or [])
+        if points and insert_index == len(lines):
+            statuses = self._route_status_values(points, self.state.path_status)
+            modes = self._route_edge_geometry_modes(points, statuses, self.state.path_geometry_modes)
+            # DECISION-019: appending work preserves earlier hand-drawn turns.
+            if math.dist(points[-1], start) > 1e-6:
+                points.append(start)
+                statuses.append(0)
+                modes.append("turn")
+            self.state.selected_type = "edge"
+            self.state.selected_idx = len(points) - 1
+            self.state.path_points = [*points, end]
+            self.state.path_status = [*statuses, 1]
+            self.state.path_geometry_modes = [*modes, "straight"]
+            self._sync_auto_path_from_editable_route()
+            return insert_index
         lines.insert(insert_index, [start, end])
         self._route_edit_replace_work_lines(lines, insert_index)
         return insert_index
@@ -13843,7 +13903,7 @@ class MainWindow(QMainWindow):
         self.state.path_geometry_modes = geometry_modes[:len(points) - 1]
         return insert_at
 
-    def _route_edit_append_point(self, point, save_undo=True):
+    def _route_edit_append_point(self, point, save_undo=True, *, is_turn=False):
         """Append a free canvas point as the next vertex of the ordered route."""
         point = (float(point[0]), float(point[1]))
         points = list(getattr(self.state, "path_points", []) or [])
@@ -13862,8 +13922,8 @@ class MainWindow(QMainWindow):
             getattr(self.state, "path_geometry_modes", []) or [],
         )
         points.append(point)
-        statuses.append(1)
-        modes.append("straight")
+        statuses.append(0 if is_turn else 1)
+        modes.append("turn" if is_turn else "straight")
         self.state.path_points = points
         self.state.path_status = statuses[: len(points) - 1]
         self.state.path_geometry_modes = modes[: len(points) - 1]
@@ -13946,6 +14006,16 @@ class MainWindow(QMainWindow):
             self.state.selected_idx = existing_node
             return True
         modifiers = QGuiApplication.keyboardModifiers()
+        if self._route_edit_mode == "add_turn":
+            if not self.state.path_points:
+                self.lbl_status.setText("请先画第一条作业线，再从末端添加转弯航点")
+                return True
+            self.state.selected_idx = self._route_edit_append_point(point, is_turn=True)
+            self.state.selected_type = "node"
+            self._sync_auto_path_from_editable_route()
+            self._draw_route_edit_overlay()
+            self.lbl_status.setText("已添加转弯航点，可继续打点或切换画作业线")
+            return True
         if self._route_edit_mode == "add_work":
             if self._route_new_line_start is None:
                 self._route_new_line_start = point
@@ -14091,7 +14161,7 @@ class MainWindow(QMainWindow):
         self._draw_static_display_layers(viewer)
         self._draw_route_edit_dynamic_overlay(lightweight=False)
 
-    def _draw_route_edit_dynamic_overlay(self, *, lightweight=False):
+    def _draw_route_edit_dynamic_overlay(self, *, lightweight=False, preview_segments=None):
         """Replace only the route graphics while a control point is dragged."""
         viewer = self.image_view.viewer
         viewer.remove_overlays(self._route_edit_dynamic_items)
@@ -14100,14 +14170,20 @@ class MainWindow(QMainWindow):
         overlay_start = len(viewer._overlay_group)
         points = list(getattr(self.state, 'path_points', []) or [])
         statuses = list(getattr(self.state, 'path_status', []) or [])
-        control_segments, _normalised_statuses = self._control_route_segments(
-            points,
-            statuses,
-            getattr(self.state, "path_geometry_modes", []),
-        )
-        preview_segments = self._simulation_segments_from_control_route(
-            control_segments
-        )
+        if lightweight:
+            work_edges = []
+            turn_edges = []
+            for index, status in enumerate(self._route_status_values(points, statuses)):
+                edges = work_edges if status == 1 else turn_edges
+                edges.append(points[index:index + 2])
+            viewer.draw_polyline_batch(work_edges, color=(0, 255, 70), width=4)
+            viewer.draw_polyline_batch(turn_edges, color=(70, 120, 255), width=3)
+            preview_segments = ()
+        elif preview_segments is None:
+            control_segments, _ = self._control_route_segments(
+                points, statuses, self.state.path_geometry_modes,
+            )
+            preview_segments = self._simulation_segments_from_control_route(control_segments)
         for segment in preview_segments:
             segment_points = [
                 (float(point.pixel_x), float(point.pixel_y))
@@ -14205,7 +14281,7 @@ class MainWindow(QMainWindow):
         viewer = self.image_view.viewer
         if self._route_drag_idx >= 0 or self._route_drag_work_index >= 0:
             viewer.setCursor(Qt.ClosedHandCursor)
-        elif self._route_edit_mode in {"add_work", "add_point"}:
+        elif self._route_edit_mode in {"add_work", "add_turn", "add_point"}:
             viewer.setCursor(Qt.CrossCursor)
         elif self._route_edit_nearest_node((x, y)) >= 0:
             viewer.setCursor(Qt.SizeAllCursor)
@@ -14231,7 +14307,7 @@ class MainWindow(QMainWindow):
         ):
             cursor = (
                 Qt.CrossCursor
-                if self._route_edit_mode in {"add_work", "add_point"}
+                if self._route_edit_mode in {"add_work", "add_turn", "add_point"}
                 else Qt.ArrowCursor
             )
         else:
@@ -14262,6 +14338,7 @@ class MainWindow(QMainWindow):
             labels = {
                 "select": "路线编辑：选择线段或拖动端点；Shift+拖动作业线可整线平移",
                 "add_work": "新增作业线：依次点击起点和终点；右键取消当前起点",
+                "add_turn": "画转弯线：从路线末端依次点击转弯航点",
                 "add_point": "添加控制点：先选择任意线段，再点击新的控制点位置",
             }
             self.lbl_status.setText(
@@ -14361,10 +14438,7 @@ class MainWindow(QMainWindow):
                 event.accept()
                 return
         if self._route_edit_active and event.key() == Qt.Key_Escape:
-            self._route_new_line_start = None
-            self._route_edit_mode = "select"
-            self.task_panel.set_route_edit_mode("select")
-            self._draw_route_edit_overlay()
+            self._on_route_edit_tool_requested("select")
             event.accept()
             return
         if self._route_edit_active and event.key() in (Qt.Key_0, Qt.Key_1):

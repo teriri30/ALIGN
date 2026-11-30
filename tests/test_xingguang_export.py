@@ -649,8 +649,12 @@ def test_xingguang_exports_current_route_and_verifies_payload(tmp_path, monkeypa
     assert geometry["field_boundary_violation_count"] == 2
     assert all("越出田块边界" in item for item in geometry["field_boundary_violations"])
     route = tmp_path / "path.json"
+    data_root = tmp_path / "app-data"
+    monkeypatch.setenv("ALIGN_USER_DATA_DIR", str(data_root))
     manifest = Path(window._write_xingguang_export(route, result, points, geometry))
     assert route.exists()
+    assert not (tmp_path / ".align-audit").exists()
+    assert manifest.is_relative_to(data_root / "export-audit")
     assert len(json.loads(route.read_text(encoding="utf-8"))["points"]) == len(points)
     assert list(tmp_path.glob("*.json")) == [route]
     assert verify_manifest(manifest) == []
@@ -674,5 +678,6 @@ def test_xingguang_exports_current_route_and_verifies_payload(tmp_path, monkeypa
     with pytest.raises(OSError, match="manifest write failed"):
         window._write_xingguang_export(failed_route, result, points, geometry)
     assert not failed_route.exists()
-    assert not (retry_dir / ".align-audit" / "failed.json.manifest.json").exists()
+    assert list(retry_dir.iterdir()) == []
+    assert list((data_root / "export-audit").rglob("*.json")) == [manifest]
     window.hide()

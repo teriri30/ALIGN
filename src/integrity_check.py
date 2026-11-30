@@ -102,21 +102,30 @@ def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = Fal
             except (TypeError, ValueError):
                 errors.append("manifest total point count is invalid")
 
-    stages = payload.get("analysis", {}).get("stage_provenance", {})
+    analysis = payload.get("analysis", {})
+    stages = analysis.get("stage_provenance", {})
+    validation = analysis.get("validation") or {}
+    manual = path_protocol.get("manual_route")
+    manual_preview = (
+        is_xingguang
+        and isinstance(manual, dict)
+        and manual.get("schema") == "align.manual-route.v1"
+        and manual.get("automatic_planning_provenance_valid") is False
+        and path_protocol.get("manual_route_validated") is True
+        and output.get("preview_only") is True
+        and output.get("machine_executable") is False
+    )
+    geometry_only = (
+        manual_preview
+        and validation.get("route_geometry_source") == "manual_control_edit_validated"
+        and validation.get("valid") is True
+        and validation.get("crop_evidence_available") is False
+    )
     for stage in ("inference", "mask", "path"):
         record = stages.get(stage) or {}
         if not record:
-            if stage == "path" and is_xingguang and path_protocol.get("manual_route"):
-                manual = path_protocol["manual_route"]
-                if (
-                    isinstance(manual, dict)
-                    and manual.get("schema") == "align.manual-route.v1"
-                    and manual.get("automatic_planning_provenance_valid") is False
-                    and path_protocol.get("manual_route_validated") is True
-                    and output.get("preview_only") is True
-                    and output.get("machine_executable") is False
-                ):
-                    continue
+            if geometry_only or (stage == "path" and manual_preview):
+                continue
             errors.append(f"{stage} provenance record is missing")
             continue
         try:
@@ -125,10 +134,10 @@ def verify_manifest(manifest_file: os.PathLike | str, verify_sources: bool = Fal
             errors.append(f"{stage} provenance is invalid: {exc}")
 
     if verify_sources:
-        for label, item in (
-            ("source image", payload.get("source_image", {})),
-            ("model", payload.get("model", {})),
-        ):
+        sources = [("source image", payload.get("source_image", {}))]
+        if not geometry_only or stages.get("inference"):
+            sources.append(("model", payload.get("model", {})))
+        for label, item in sources:
             recorded_path = str(item.get("path", ""))
             expected = str(item.get("sha256", ""))
             path = _resolve_recorded_path(recorded_path, manifest_path)

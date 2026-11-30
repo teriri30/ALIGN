@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QRectF, QPoint, QPointF, Signal, QSize
 from PySide6.QtGui import (
     QPainter, QPen, QColor, QBrush, QPixmap, QImage,
     QWheelEvent, QMouseEvent, QKeyEvent, QTransform, QFont,
-    QPolygonF,
+    QPolygonF, QPainterPath,
 )
 from PySide6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsEllipseItem,
@@ -661,16 +661,17 @@ class ImageViewer(QGraphicsView):
 
     def remove_overlays(self, items):
         """Remove a caller-owned overlay subset without disturbing other layers."""
-        for item in list(items or []):
-            if item in self._overlay_group:
-                self._overlay_group.remove(item)
-            for key, layer_items in list(self._overlay_layers.items()):
-                if item in layer_items:
-                    self._overlay_layers[key] = [
-                        candidate for candidate in layer_items if candidate is not item
-                    ]
-                    if not self._overlay_layers[key]:
-                        self._overlay_layers.pop(key, None)
+        removed = set(items or [])
+        if not removed:
+            return
+        self._overlay_group[:] = [item for item in self._overlay_group if item not in removed]
+        for key, layer_items in list(self._overlay_layers.items()):
+            kept = [item for item in layer_items if item not in removed]
+            if kept:
+                self._overlay_layers[key] = kept
+            else:
+                self._overlay_layers.pop(key, None)
+        for item in removed:
             if item is not None and item.scene() is self._scene:
                 self._scene.removeItem(item)
 
@@ -692,6 +693,21 @@ class ImageViewer(QGraphicsView):
             line = self._scene.addLine(x1, y1, x2, y2, pen)
             line.setZValue(25)
             self._register_overlay_item(line, layer=layer)
+
+    def draw_polyline_batch(self, polylines, *, color, width):
+        """Draw disjoint route edges in one scene item per style."""
+        path = QPainterPath()
+        for first, *rest in polylines:
+            path.moveTo(*first)
+            for point in rest:
+                path.lineTo(*point)
+        if path.isEmpty():
+            return
+        pen = QPen(QColor(*reversed(color)), width)
+        pen.setCosmetic(True)
+        item = self._scene.addPath(path, pen)
+        item.setZValue(25)
+        self._register_overlay_item(item)
 
     def draw_polygon(self, pts, color=(0, 200, 80), outline=None, width=1, alpha=255, layer=None):
         if len(pts) < 3:

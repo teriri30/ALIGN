@@ -1275,3 +1275,10 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
   6. 共用坐标导出入口在 `fail_closed` 下也放行田界和语义支撑区的明确诊断。原始规划验证原样保存在清单中，导出提醒另记入 `analysis.export_boundary_warnings`。出口还会检查整段折线，覆盖两端都在界内但折线穿出凹田界的情况。
 - **代码锚点**：`path_planner.validate_machine_compatibility_geometry`、`path_planner.export_machine_compatibility_path`、`pyside6_app.main_window.MainWindow._prepare_xingguang_export`、`MainWindow._export_candidate_path`、`footprint_planner.assess_footprint_hard_constraints`。
 - **测试锚点**：`tests/test_machine_compat_export.py::test_export_warns_and_writes_files_when_boundary_policy_is_warn`、`tests/test_machine_compat_export.py::test_validate_geometry_collects_all_boundary_violations_in_warn_mode`、`tests/test_geo_export_safety.py`（严格模式放行边界诊断，混合禁行区冲突仍拦截）、`tests/test_xingguang_export.py`（导出及清单回读）。
+
+## DECISION-078：星光单文件导出、路线拖动预览和纯手绘（2026-11-30）
+
+- 星光 JSON 的导出目录只写路线 JSON。校验清单归档到应用数据目录 `export-audit/xingguang/`，保留路线哈希和输出路径。
+- 拖动作业线或节点时用轻量控制折线实时预览，松手后重建路线并使旧验证失效。
+- 空路线可直接进入编辑器。按行驶顺序绘制作业线和转弯航点。无作物掩膜时复用田界、禁行区和机具几何验证，并显式标记覆盖与碾压评价缺少掩膜证据。星光导出仍核对源影像、当前路线及输出文件。
+- 回归：`tests/test_route_edit_pyside.py`、`tests/test_xingguang_export.py`、`tests/test_research_integrity.py`。
