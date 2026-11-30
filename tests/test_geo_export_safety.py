@@ -284,7 +284,7 @@ def test_geo_export_ignores_valid_transient_pipeline_path_without_canonical_stat
         window._geo_export_payload()
 
 
-def test_geo_export_rejects_segment_crossing_concave_field_even_when_vertices_are_inside(monkeypatch):
+def test_geo_export_warns_but_allows_segment_crossing_concave_field(monkeypatch):
     QApplication.instance() or QApplication([])
     window = MainWindow()
     window._tif_rgb = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -299,13 +299,23 @@ def test_geo_export_rejects_segment_crossing_concave_field_even_when_vertices_ar
         "validation": {"valid": True},
         "is_valid": True,
     })
+    monkeypatch.setenv("ALIGN_EXPORT_GATE", "fail_closed")
+    warnings = []
+    monkeypatch.setattr(window.log_panel, "warn", warnings.append)
     monkeypatch.setattr(window, "_verify_scientific_provenance", lambda _path: None)
 
-    with pytest.raises(ValueError, match="field boundary"):
-        window._geo_export_payload()
+    _path_result, points = window._geo_export_payload()
+
+    assert len(points) == 2
+    assert [(point["pixel_x"], point["pixel_y"]) for point in points] == [
+        (20.0, 80.0), (80.0, 80.0),
+    ]
+    assert any("leaves field boundary" in warning for warning in warnings)
+    window.close()
 
 
-def test_geo_export_rejects_valid_flag_when_route_point_leaves_field_boundary(monkeypatch):
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_geo_export_warns_but_allows_route_point_outside_field(monkeypatch, forbidden):
     QApplication.instance() or QApplication([])
     window = MainWindow()
     window._tif_rgb = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -316,13 +326,37 @@ def test_geo_export_rejects_valid_flag_when_route_point_leaves_field_boundary(mo
         (90.0, 90.0),
         (10.0, 90.0),
     ]
+    reason = "turn_approach segment leaves field boundary"
+    issues = [
+        "履带离开语义支撑区 51.4% > 5.0%",
+        "农机兼容转弯直线越出田块边界：point=151->152",
+        f"转弯运动学不可行: {reason}",
+    ]
+    if forbidden:
+        issues.append("履带进入禁行区 1.0% > 0.0%")
     window._store_path_result({
         "full_path": [[(20.0, 20.0), (95.0, 20.0)]],
         "segment_types": ["work"],
-        "validation": {"valid": True},
-        "is_valid": True,
+        "validation": {"valid": False, "issues": issues},
+        "turn_assessment": {"hard_reasons": [reason]},
+        "is_valid": False,
     })
+    monkeypatch.setenv("ALIGN_EXPORT_GATE", "fail_closed")
+    warnings = []
+    monkeypatch.setattr(window.log_panel, "warn", warnings.append)
     monkeypatch.setattr(window, "_verify_scientific_provenance", lambda _path: None)
 
-    with pytest.raises(ValueError, match="field boundary"):
-        window._geo_export_payload()
+    try:
+        if forbidden:
+            with pytest.raises(ValueError, match="履带进入禁行区"):
+                window._geo_export_payload()
+        else:
+            path_result, points = window._geo_export_payload()
+            assert len(points) == 2
+            assert points[-1]["pixel_x"] == 95.0
+            assert any("leaves field boundary" in warning for warning in warnings)
+            assert any("51.4%" in warning for warning in warnings)
+            assert any("151->152" in warning for warning in path_result["export_boundary_warnings"])
+            assert path_result["validation"]["valid"] is False
+    finally:
+        window.close()

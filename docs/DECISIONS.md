@@ -502,7 +502,7 @@
   6. 自动规划模式（`manual_edit_mode=False`）保持原有行为：所有超限问题均为 error，保持科研门禁严格。
 - 代码锚点：`footprint_planner.assess_footprint_hard_constraints`（新增 `manual_edit_mode` 参数与 severity 分类逻辑）、`footprint_planner.validate_footprints`（读取 `config["manual_edit_mode"]` 并传递）、`pyside6_app.main_window.MainWindow._validate_manual_route`（设置 `manual_edit_mode=True`、分离 errors/warnings、只用 errors 判断 valid）。
 - 测试锚点：`tests/test_route_edit_validation.py`（待新增：manual_edit_mode 下 warnings 不阻断 valid、errors 仍阻断、自动规划模式行为不变）。
-- 允许的变更方式：可调整具体哪些指标属于硬错误/软警告，但必须保持"田界越界/禁行区冲突/曲率不足永远是硬错误"原则，不得让用户绕过物理安全约束。
+- 允许的变更方式：可调整具体哪些指标属于硬错误/软警告。原口径「田界越界永远是硬错误」已由用户 2026-11-30 明确推翻（越界只提醒、不拦截坐标生成，见 DECISION-077）；「禁行区冲突/曲率不足永远是硬错误」原则仍保持，不得让用户绕过该物理安全约束。
 
 <!-- DECISION-026: manual route edit validation separates hard errors from soft warnings. -->
 
@@ -1261,3 +1261,17 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
   - **建议起点外延 1.0 m → 1.5 m**：星光导出在路线首部包含「起点 → 首个作业点」段，建议起点恰在 1.0 m 时必触发 >1 m 门禁；1.5 m 留有余量，套圈模式不受影响的（建议值本身用户可拖动）。
 - **1 m 点距门禁不设例外（用户口径 2026-11-19）**：作业线只生成在宽行作业带上（窄行仅为识别与分类证据，永不成为作业线），宽行间隔农艺上不可能小于 1 m；套圈模式的转弯连接段同样不会出现 <1 m。故「相邻航点间距严格大于 1 米」对作业段与直角转弯横移段均保持 fail-closed，不放宽。华南农大 TXT 无此约束。
 - **测试锚点**：`tests/test_machine_presets.py`（13 项：注册表解析/配置校验/面板锁定/管理器内置保护/键递增）、`tests/test_xingguang_export.py::test_xingguang_headland_turns_are_right_angled_extensions`（精确 90°、延长段 40px=2m/0.05mpp、退化）、`test_xingguang_turns_align_meridian_when_line_ends_are_axially_offset`（轴向错位 60px 时滞后侧延长 40+60px、双直角）、`test_xingguang_thins_dense_bend_vertices_above_terminal_min_spacing`（0.5 m 折点抽稀到 ≥1.05 m）、`tests/test_research_integrity.py::test_machine_txt_accepts_verified_terminal_sample_precision`。全量见当日提交说明。
+
+## DECISION-077：田界越界从导出硬拦截降级为提醒（2026-11-30）
+
+- **背景**：星光/农机兼容导出在 `validate_machine_compatibility_geometry` 对每条直边做田界检查并无条件 raise（「农机兼容转弯直线越出田块边界：point=i->i+1」），逐点直行模式在田角收窄处的转弯延长段必然触发，导出被整体中止；人工编辑后同样的越界在 `manual_edit_mode` 验证里是硬错误，验证不通过也无法导出。
+- **用户裁定（原话）**：「这只能作为提醒，而不能限制我生成坐标，如果我一定要生成坐标，也得给出我。」用户明确推翻 DECISION-026 末尾「田界越界永远是硬错误」的允许变更边界。
+- **决策**：
+  1. `validate_machine_compatibility_geometry` 与 `export_machine_compatibility_path` 新增 `boundary_policy` 参数（`"raise"` 默认 / `"warn"`）。warn 时越界逐条记入 `field_boundary_violations`（含 point 区间）并继续导出，违规清单随 JSON `geometry_validation` 与 TXT 清单落盘供人工复核。
+  2. 桌面两条导出路径（星光 JSON `_prepare_xingguang_export`、编号 TXT `_export_candidate_path`）均传 `boundary_policy="warn"`，存在违规时日志面板输出醒目提醒（前列举、后计数）。
+  3. 人工路线验证将已识别的田界越界和履带离开语义支撑区诊断列为提醒。单独出现这些诊断时，验证可通过并导出坐标。
+  4. 规划期校验（`plan_xingguang_route` 内调用）保持默认 raise——捕获后记入 `xingguang_protocol_issue` 的既有行为不变，规划阶段照常提示「星光路线待调整」。
+  5. 自动规划（非 manual_edit_mode）的科研门禁不变；**禁行区冲突、曲率不足、坐标异常、作业线交叉在任何模式下仍是硬错误**；DECISION-076 的「相邻航点间距 >1 m」门禁不变。
+  6. 共用坐标导出入口在 `fail_closed` 下也放行田界和语义支撑区的明确诊断。原始规划验证原样保存在清单中，导出提醒另记入 `analysis.export_boundary_warnings`。出口还会检查整段折线，覆盖两端都在界内但折线穿出凹田界的情况。
+- **代码锚点**：`path_planner.validate_machine_compatibility_geometry`、`path_planner.export_machine_compatibility_path`、`pyside6_app.main_window.MainWindow._prepare_xingguang_export`、`MainWindow._export_candidate_path`、`footprint_planner.assess_footprint_hard_constraints`。
+- **测试锚点**：`tests/test_machine_compat_export.py::test_export_warns_and_writes_files_when_boundary_policy_is_warn`、`tests/test_machine_compat_export.py::test_validate_geometry_collects_all_boundary_violations_in_warn_mode`、`tests/test_geo_export_safety.py`（严格模式放行边界诊断，混合禁行区冲突仍拦截）、`tests/test_xingguang_export.py`（导出及清单回读）。

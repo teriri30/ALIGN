@@ -5602,8 +5602,19 @@ def validate_machine_compatibility_geometry(
     *,
     field_polygon: Optional[np.ndarray] = None,
     forbidden_regions: Optional[List[List[Tuple[float, float]]]] = None,
+    boundary_policy: str = "raise",
 ) -> Dict:
-    """Validate the actual straight segments sent to the terminal."""
+    """Validate the actual straight segments sent to the terminal.
+
+    ``boundary_policy`` controls field-boundary violations: ``"raise"``（默认）
+    直接抛出异常；``"warn"`` 只把违规逐条记入返回值的
+    ``field_boundary_violations`` 并放行——用户 2026-11-30 裁定：越界只能
+    作为提醒，不能限制坐标生成；违规清单随导出清单落盘供人工复核。
+    禁行区冲突在任何策略下都仍然拦截。
+    """
+    policy = str(boundary_policy or "raise").strip().lower()
+    if policy not in {"raise", "warn"}:
+        raise ValueError(f"未知田界校验策略：{boundary_policy}")
     if len(compat_points) < 2:
         raise ValueError("农机兼容路径少于两个点，不能进行几何校验")
     forbidden_polygons = []
@@ -5628,6 +5639,7 @@ def validate_machine_compatibility_geometry(
             )
         forbidden_polygons.append(polygon)
 
+    boundary_violations: List[str] = []
     for index in range(1, len(compat_points)):
         previous = compat_points[index - 1]
         current = compat_points[index]
@@ -5636,10 +5648,13 @@ def validate_machine_compatibility_geometry(
             (float(current["pixel_x"]), float(current["pixel_y"])),
         ]
         if not segment_within_field_boundary(segment, field_polygon):
-            raise ValueError(
+            message = (
                 "农机兼容转弯直线越出田块边界："
                 f"point={index - 1}->{index}"
             )
+            if policy == "raise":
+                raise ValueError(message)
+            boundary_violations.append(message)
         geometry = LineString(segment)
         for region_index, polygon in enumerate(forbidden_polygons):
             if polygon.intersects(geometry):
@@ -5647,11 +5662,16 @@ def validate_machine_compatibility_geometry(
                     "农机兼容路径直线进入禁行区："
                     f"point={index - 1}->{index}, region={region_index + 1}"
                 )
-    return {
+    diagnostics = {
         "field_boundary_checked": field_polygon is not None,
         "forbidden_regions_checked": len(forbidden_polygons),
         "valid": True,
     }
+    if boundary_violations:
+        diagnostics["boundary_policy"] = policy
+        diagnostics["field_boundary_violations"] = boundary_violations
+        diagnostics["field_boundary_violation_count"] = len(boundary_violations)
+    return diagnostics
 
 
 def export_machine_compatibility_path(
@@ -5661,6 +5681,7 @@ def export_machine_compatibility_path(
     duplicate_distance_m: Optional[float] = None,
     field_polygon: Optional[np.ndarray] = None,
     forbidden_regions: Optional[List[List[Tuple[float, float]]]] = None,
+    boundary_policy: str = "raise",
 ) -> Tuple[List[Dict], Dict]:
     """Export straight-turn terminal PATH files, max 50 points each.
 
@@ -5681,6 +5702,7 @@ def export_machine_compatibility_path(
         compat_points,
         field_polygon=field_polygon,
         forbidden_regions=forbidden_regions,
+        boundary_policy=boundary_policy,
     )
     diagnostics["geometry"] = geometry_diagnostics
     cfg = Config()

@@ -274,6 +274,82 @@ def test_machine_compatibility_rejects_a_chord_outside_a_concave_field(tmp_path)
         )
 
 
+def test_validate_geometry_collects_all_boundary_violations_in_warn_mode():
+    """DECISION-077: warn policy records every violation and never raises."""
+    from path_planner import validate_machine_compatibility_geometry
+
+    field = np.asarray(
+        [(0, 0), (10, 0), (10, 10), (0, 10)],
+        dtype=np.float64,
+    )
+    compat_points = [
+        {"pixel_x": 0.0, "pixel_y": 0.0},
+        {"pixel_x": 5.0, "pixel_y": 5.0},
+        {"pixel_x": 20.0, "pixel_y": 5.0},
+        {"pixel_x": 20.0, "pixel_y": 8.0},
+    ]
+
+    diagnostics = validate_machine_compatibility_geometry(
+        compat_points,
+        field_polygon=field,
+        boundary_policy="warn",
+    )
+
+    assert diagnostics["valid"] is True
+    violations = diagnostics["field_boundary_violations"]
+    assert len(violations) == 2
+    assert diagnostics["field_boundary_violation_count"] == 2
+    assert any("point=1->2" in item for item in violations)
+    assert any("point=2->3" in item for item in violations)
+
+    # Default policy stays fail-closed.
+    with pytest.raises(ValueError, match="越出田块边界"):
+        validate_machine_compatibility_geometry(
+            compat_points,
+            field_polygon=field,
+        )
+
+    with pytest.raises(ValueError, match="未知田界校验策略"):
+        validate_machine_compatibility_geometry(
+            compat_points,
+            field_polygon=field,
+            boundary_policy="ignore",
+        )
+
+
+def test_export_warns_and_writes_files_when_boundary_policy_is_warn(tmp_path):
+    """DECISION-077: boundary violations become advisory; coordinates export."""
+    from path_planner import export_machine_compatibility_path
+
+    route = [
+        _point(120.0000, 30.0080, 0, "work", 1, 8),
+        _point(120.0001, 30.0080, 0, "work", 2, 8),
+        _point(120.0008, 30.0020, 1, "turn", 8, 2),
+        _point(120.0009, 30.0020, 2, "work", 9, 2),
+        _point(120.0010, 30.0020, 2, "work", 10, 2),
+    ]
+    field = np.asarray(
+        [(0, 0), (10, 0), (10, 3), (3, 3), (3, 10), (0, 10)],
+        dtype=np.float64,
+    )
+    output = tmp_path / "machine.path"
+
+    points, diagnostics = export_machine_compatibility_path(
+        route,
+        str(output),
+        field_polygon=field,
+        boundary_policy="warn",
+    )
+
+    assert output.exists()
+    geometry = diagnostics["geometry"]
+    violations = geometry["field_boundary_violations"]
+    assert geometry["boundary_policy"] == "warn"
+    assert len(violations) >= 1
+    assert all("越出田块边界" in item for item in violations)
+    assert len(points) > 0
+
+
 def test_machine_compatibility_splits_after_fifty_points_and_continues_numbering(
     tmp_path,
 ):

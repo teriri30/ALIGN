@@ -240,6 +240,74 @@ def test_footprint_hard_constraints_keep_core_overlap_as_report_only_by_default(
     assert "validation_gate_exceeded:track_core_overlap_pct" not in result["hard_reasons"]
 
 
+def test_manual_edit_mode_downgrades_outside_field_to_warning_only():
+    """DECISION-077: 田界越界在人工编辑模式下只提醒、不阻断；禁行区仍是硬错误。"""
+    from footprint_planner import assess_footprint_hard_constraints
+
+    metrics = {
+        "valid": True,
+        "track_core_overlap_pct": 0.0,
+        "planned_target_geometric_coverage_pct": 100.0,
+        "track_outside_field_pct": 51.4,
+        "track_outside_support_pct": 51.4,
+    }
+    config = {
+        "validation_profile": "field_trial",
+        "planning_support_mask": object(),
+    }
+
+    manual = assess_footprint_hard_constraints(
+        metrics, config, manual_edit_mode=True
+    )
+    assert manual["valid"] is True
+    outside_issues = [
+        issue for issue in manual["issues"]
+        if "track_outside_field_pct" in issue.get("raw", "")
+    ]
+    assert outside_issues and all(
+        issue["severity"] == "warning" for issue in outside_issues
+    )
+    support_issues = [
+        issue for issue in manual["issues"]
+        if "track_outside_support_pct" in issue.get("raw", "")
+    ]
+    assert support_issues and all(
+        issue["severity"] == "warning" for issue in support_issues
+    )
+
+    automatic = assess_footprint_hard_constraints(
+        metrics,
+        {"validation_profile": "field_trial"},
+    )
+    assert automatic["valid"] is False
+    assert any(
+        issue["severity"] == "error"
+        for issue in automatic["issues"]
+        if "track_outside_field_pct" in issue.get("raw", "")
+    )
+
+    forbidden = assess_footprint_hard_constraints(
+        {
+            "valid": True,
+            "track_core_overlap_pct": 0.0,
+            "planned_target_geometric_coverage_pct": 100.0,
+            "track_outside_field_pct": 0.0,
+            "track_forbidden_overlap_pct": 1.0,
+        },
+        {
+            "validation_profile": "field_trial",
+            "forbidden_mask": object(),
+        },
+        manual_edit_mode=True,
+    )
+    assert forbidden["valid"] is False
+    assert any(
+        issue["severity"] == "error"
+        for issue in forbidden["issues"]
+        if "track_forbidden_overlap_pct" in issue.get("raw", "")
+    )
+
+
 @pytest.mark.parametrize("metric", [float("nan"), float("inf"), "invalid"])
 def test_machine_candidate_validation_rejects_non_finite_machine_envelope_metric(monkeypatch, metric):
     import path_planner

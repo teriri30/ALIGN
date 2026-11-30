@@ -7614,6 +7614,23 @@ class MainWindow(QMainWindow):
         if panel is not None:
             panel.warn(f"{notice}（已放行）")
 
+    @staticmethod
+    def _is_boundary_export_warning(issue) -> bool:
+        if isinstance(issue, dict):
+            issue = issue.get("raw") or issue.get("description", "")
+        detail = str(issue).removeprefix("转弯运动学不可行: ")
+        # Match the planner's explicit out-of-bounds diagnostics. Failed
+        # geometry construction and unavailable metrics still need review.
+        return detail.startswith((
+            "履带越界率 ",
+            "履带离开语义支撑区 ",
+            "整机平面包络越出田块 ",
+            "路线履带越界率",
+            "农机兼容转弯直线越出田块边界：point=",
+        )) or detail.endswith(" segment leaves field boundary") or (
+            detail == "inter-region transfer leaves field boundary"
+        )
+
     def _record_compatibility_preview_risk(self, detail: str) -> None:
         """Surface compatibility diagnostics in the log without blocking."""
         panel = getattr(self, "log_panel", None)
@@ -7731,9 +7748,19 @@ class MainWindow(QMainWindow):
         )
         if bool((path_result.get("turn_assessment", {}) or {}).get("kinematically_infeasible")):
             hard_reasons.append("路径包含仅供显示的不可执行直线连接")
-        if not path_valid or hard_reasons:
-            issues = list(validation.get("issues") or []) + hard_reasons
-            detail = "；".join(str(item) for item in issues[:5]) or "路径未经验证"
+        validation_issues = list(validation.get("issues") or []) if not path_valid else []
+        issues = validation_issues + hard_reasons
+        boundary_warnings = []
+        for issue in [*issues, *(validation.get("warnings") or [])]:
+            if self._is_boundary_export_warning(issue):
+                detail = str(issue)
+                if isinstance(issue, dict):
+                    detail = issue.get("description") or issue.get("raw") or detail
+                if detail not in boundary_warnings:
+                    boundary_warnings.append(detail)
+        blocking_issues = [issue for issue in issues if not self._is_boundary_export_warning(issue)]
+        if blocking_issues or (not path_valid and not validation_issues):
+            detail = "；".join(str(item) for item in blocking_issues[:5]) or "路径未经验证"
             if manual_compatibility_route:
                 self._record_compatibility_preview_risk(detail)
             else:
@@ -7829,11 +7856,16 @@ class MainWindow(QMainWindow):
                         else ("work" if segment_index % 2 == 0 else "turn")
                     )
                     if not segment_within_field_boundary(segment, polygon):
-                        self._confirm_export_risk(
-                            "导出确认",
-                            "route segment leaves field boundary; fail_closed mode will abort export: "
-                            f"segment={segment_index}, type={segment_type}",
+                        boundary_warnings.append(
+                            "route segment leaves field boundary: "
+                            f"segment={segment_index}, type={segment_type}"
                         )
+        if boundary_warnings:
+            path_result["export_boundary_warnings"] = boundary_warnings
+            shown = "；".join(boundary_warnings[:5])
+            if len(boundary_warnings) > 5:
+                shown += f"；另有 {len(boundary_warnings) - 5} 条，详见导出清单"
+            self.log_panel.warn("田界及语义支撑区提醒（坐标照常生成）：" + shown)
         if manual_compatibility_route:
             # A dragged control route is intentionally no longer the untouched
             # output of the automatic planner, so its old path-stage
@@ -8240,6 +8272,9 @@ class MainWindow(QMainWindow):
                 "turn_strategy": str(getattr(self.state, "turn_strategy", "")),
                 "validation": self._manifest_jsonable(
                     path_result.get("validation", {}) or {}
+                ),
+                "export_boundary_warnings": self._manifest_jsonable(
+                    path_result.get("export_boundary_warnings") or []
                 ),
                 "layout": self._manifest_jsonable(
                     path_result.get("layout", {}) or {}
@@ -11239,7 +11274,16 @@ class MainWindow(QMainWindow):
             raise ValueError("请先确认有效田块边界，再导出星光作业路线")
         geometry = validate_machine_compatibility_geometry(
             points, field_polygon=boundary, forbidden_regions=self.state.forbidden_regions,
+            # 用户 2026-11-30 裁定：田界越界只提醒、不拦截坐标生成；
+            # 违规清单进入 geometry_validation 随 JSON 与清单落盘。
+            boundary_policy="warn",
         )
+        boundary_violations = list(geometry.get("field_boundary_violations") or [])
+        if boundary_violations:
+            shown = "；".join(boundary_violations[:3])
+            if len(boundary_violations) > 3:
+                shown += f"；另有 {len(boundary_violations) - 3} 处"
+            self.log_panel.warn("田界提醒（仅提示、不拦截导出）：" + shown)
         return path_result, points, boundary.tolist(), geometry
 
     def _write_xingguang_export(self, path, path_result, points, geometry):
@@ -11411,7 +11455,20 @@ class MainWindow(QMainWindow):
                 forbidden_regions=(
                     getattr(self.state, "forbidden_regions", []) or []
                 ),
+                # 用户 2026-11-30 裁定：田界越界只提醒、不拦截坐标生成。
+                boundary_policy="warn",
             )
+            _boundary_violations = list(
+                ((protocol_metadata or {}).get("geometry") or {}).get(
+                    "field_boundary_violations"
+                )
+                or []
+            )
+            if _boundary_violations:
+                _shown = "；".join(_boundary_violations[:3])
+                if len(_boundary_violations) > 3:
+                    _shown += f"；另有 {len(_boundary_violations) - 3} 处"
+                self.log_panel.warn("田界提醒（仅提示、不拦截导出）：" + _shown)
             manifest_points = list(manifest_points)
             manifest_format = "$PATH_MACHINE_COMPAT"
             protocol_metadata.update({
@@ -13173,7 +13230,8 @@ class MainWindow(QMainWindow):
         explicit in validation and manifest data.
 
         When validating manual routes, issues are separated into hard errors
-        (田界越界、禁行区冲突、坐标异常) and soft warnings (碾压率略高、覆盖率略低).
+        (禁行区冲突、坐标异常、曲率不足) and soft warnings (碾压率略高、覆盖率略低、
+        田界越界——用户 2026-11-30 裁定越界只提醒、不拦截坐标生成).
         Only hard errors set auto_path_valid to False and block export.
         Soft warnings are displayed to the user but do not block operations.
         """
@@ -13276,7 +13334,9 @@ class MainWindow(QMainWindow):
         errors = []
         warnings = []
         for issue in all_issues:
-            if isinstance(issue, dict):
+            if self._is_boundary_export_warning(issue):
+                warnings.append(issue["description"] if isinstance(issue, dict) else str(issue))
+            elif isinstance(issue, dict):
                 if issue.get("severity") == "warning":
                     warnings.append(issue["description"])
                 else:
@@ -13286,7 +13346,7 @@ class MainWindow(QMainWindow):
                 errors.append(str(issue))
 
         # Only hard errors affect validity
-        validation["valid"] = len(errors) == 0
+        validation["valid"] = not errors and (bool(all_issues) or validation.get("valid") is True)
         validation["errors"] = errors
         validation["warnings"] = warnings
 
@@ -13301,11 +13361,11 @@ class MainWindow(QMainWindow):
         st.auto_path_desc = (
             "人工路线已按当前掩膜、农机、田界和禁行区完成几何验证"
             if st.auto_path_valid
-            else "人工路线存在需要处理的硬错误（田界越界/禁行区冲突/曲率不足）"
+            else "人工路线存在需要处理的硬错误（禁行区冲突/曲率不足；田界越界仅提醒）"
         )
         if warnings:
             if st.auto_path_valid:
-                st.auto_path_desc += f"（{len(warnings)}个软提示：覆盖率可优化）"
+                st.auto_path_desc += f"（{len(warnings)} 条提醒）"
         st.path_provenance = {}
         st.path_runtime = {
             "route_geometry_source": "manual_control_edit_validated"

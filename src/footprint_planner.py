@@ -1653,10 +1653,11 @@ def assess_footprint_hard_constraints(
         except (KeyError, TypeError, ValueError):
             limit = float("nan")
         if value is not None and np.isfinite(limit) and value > limit:
-            # Hard violations:田界越界、禁行区冲突 → error
+            # Hard violations: 禁行区冲突 → error
             # Soft warnings: 略高的碾压率、略低的覆盖率 → warning (manual_edit_mode only)
+            # 田界越界（track_outside_field_pct）在人工编辑模式下只提醒：
+            # 用户 2026-11-30 裁定越界不能限制坐标生成，只作提示。
             is_critical = name in (
-                "track_outside_field_pct",
                 "track_forbidden_overlap_pct",
                 "machine_outside_field_pct",
                 "machine_forbidden_overlap_pct"
@@ -1695,7 +1696,14 @@ def assess_footprint_hard_constraints(
         "track_outside_field_pct", "track_outside_support_pct",
         "track_uncertain_overlap_pct", "track_forbidden_overlap_pct",
     ):
-        severity = "error" if name in ("track_outside_field_pct", "track_forbidden_overlap_pct") else "warning"
+        if name == "track_forbidden_overlap_pct":
+            severity = "error"
+        elif name == "track_outside_field_pct":
+            # 人工编辑模式下田界越界只提醒（用户 2026-11-30 裁定）；
+            # 自动规划保持 error，科研门禁不变。
+            severity = "warning" if manual_edit_mode else "error"
+        else:
+            severity = "warning"
         add_exceeded(name, severity)
 
     if profile == "machine_candidate":

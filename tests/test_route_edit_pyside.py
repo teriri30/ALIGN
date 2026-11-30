@@ -1401,8 +1401,8 @@ def test_manual_route_validation_reuses_planner_validator_and_records_source(mon
         captured["main_angle"] = main_angle
         captured["segment_types"] = kwargs["segment_types"]
         return {
-            "valid": True,
-            "issues": [],
+            "valid": False,
+            "issues": ["履带越界率 8.0% > 1.0%", "履带离开语义支撑区 51.4% > 5.0%"],
             "total_length_m": 230.0,
             "work_length_m": 200.0,
             "turn_length_m": 30.0,
@@ -1422,6 +1422,8 @@ def test_manual_route_validation_reuses_planner_validator_and_records_source(mon
         (100.0, 0.0), (118.0, 12.0), (100.0, 30.0)
     ]
     assert validation["valid"] is True
+    assert validation["warnings"] == ["履带越界率 8.0% > 1.0%", "履带离开语义支撑区 51.4% > 5.0%"]
+    assert validation["errors"] == []
     assert validation["route_geometry_source"] == "manual_control_edit_validated"
     assert validation["automatic_planning_provenance_valid"] is False
     assert window.state.path_provenance == {}

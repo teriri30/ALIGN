@@ -617,8 +617,10 @@ def test_xingguang_exports_current_route_and_verifies_payload(tmp_path, monkeypa
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
     window.state.field_boundary = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    export_warnings = ["履带离开语义支撑区 51.4% > 5.0%"]
     path_result = {"full_path": [[(10, 10), (50, 10)], [(50, 10), (50, 50)]],
-                   "segment_types": ["work", "turn"], "validation": {"valid": True}}
+                   "segment_types": ["work", "turn"], "validation": {"valid": True},
+                   "export_boundary_warnings": export_warnings}
     start = _point(*SAMPLE[0], 10, 10)
     junction = _point(*SAMPLE[1], 50, 10)
     end = _point(*SAMPLE[2], 50, 50)
@@ -641,14 +643,22 @@ def test_xingguang_exports_current_route_and_verifies_payload(tmp_path, monkeypa
     window.state.source_sha256 = file_sha256(source)
     for stage in ("inference", "mask", "path"):
         setattr(window.state, f"{stage}_provenance", make_stage_record(stage, "test", {}, []))
+    window.state.field_boundary = [(0, 0), (40, 0), (40, 40), (0, 40)]
     result, points, _boundary, geometry = window._prepare_xingguang_export()
+    assert geometry["boundary_policy"] == "warn"
+    assert geometry["field_boundary_violation_count"] == 2
+    assert all("越出田块边界" in item for item in geometry["field_boundary_violations"])
     route = tmp_path / "path.json"
     manifest = Path(window._write_xingguang_export(route, result, points, geometry))
+    assert route.exists()
+    assert len(json.loads(route.read_text(encoding="utf-8"))["points"]) == len(points)
     assert list(tmp_path.glob("*.json")) == [route]
     assert verify_manifest(manifest) == []
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     assert payload["output"]["point_count"] == 3
     assert payload["output"]["machine_executable"] is False
+    assert payload["output"]["path_protocol"]["geometry_validation"]["field_boundary_violation_count"] == 2
+    assert payload["analysis"]["export_boundary_warnings"] == export_warnings
     route.write_text('{"points": [[117.0000000, 36.0000000], [117.0010000, 36.0000000]]}', encoding="utf-8")
     payload["output"]["sha256"] = file_sha256(route)
     manifest.write_text(json.dumps(payload), encoding="utf-8")
