@@ -137,6 +137,11 @@ def test_manager_dialog_delete_guard_for_builtins(monkeypatch):
 
     QApplication.instance() or QApplication([])
     monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *a, **k: QMessageBox.Yes),
+    )
 
     presets = resolve_machine_presets(None)
     dialog = MachinePresetManagerDialog(presets)

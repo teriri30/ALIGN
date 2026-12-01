@@ -94,11 +94,20 @@ class LauncherDialog(QDialog):
         self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         lo.addWidget(self.list_widget)
         bt = QHBoxLayout()
-        bd = QPushButton("\u5220\u9664"); bd.clicked.connect(self._on_delete)
+        self.recent_remove_button = QPushButton("移出最近项目")
+        self.recent_remove_button.setToolTip("只移除最近项目记录，不会删除原始影像文件")
+        self.recent_remove_button.clicked.connect(self._on_delete)
+        self.list_widget.currentItemChanged.connect(
+            lambda current, _previous: self.recent_remove_button.setEnabled(
+                current is not None
+                and current.data(Qt.UserRole + 1) == "recent"
+            )
+        )
+        self.recent_remove_button.setEnabled(False)
         bc = QPushButton("\u53d6\u6d88"); bc.clicked.connect(self.reject)
         bo = QPushButton("\u6253\u5f00\u9879\u76ee")
         bo.clicked.connect(self._on_open_selected)
-        bt.addWidget(bd); bt.addStretch(); bt.addWidget(bc); bt.addWidget(bo)
+        bt.addWidget(self.recent_remove_button); bt.addStretch(); bt.addWidget(bc); bt.addWidget(bo)
         lo.addLayout(bt)
     def _refresh_list(self):
         self.list_widget.clear()

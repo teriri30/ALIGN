@@ -1299,7 +1299,10 @@ class TaskPanel(QWidget):
         self.route_add_turn_btn = QPushButton("画转弯线")
         self.route_add_turn_btn.setCheckable(True)
         self.route_add_turn_btn.setToolTip("从路线末端按行驶顺序依次点击转弯航点")
-        self.route_validate_btn = QPushButton("验证路线")
+        self.route_validate_btn = QPushButton("重新检查")
+        self.route_validate_btn.setToolTip(
+            "完成编辑时自动检查；需要时可在这里重新检查当前路线"
+        )
         self.route_add_point_btn = QPushButton("新增点")
         self.route_add_point_btn.setCheckable(True)
         self.route_add_point_btn.setToolTip(

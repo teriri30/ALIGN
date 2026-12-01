@@ -15,7 +15,7 @@ import os
 
 
 class RouteExportDialog(QDialog):
-    def __init__(self, parent=None, *, preferred_protocol="path_txt"):
+    def __init__(self, parent=None, *, preferred_protocol="path_txt", available_protocols=None):
         super().__init__(parent)
         from machine_path_format import MACHINE_COMPATIBILITY_INFM_LINE, MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE
         from xingguang_export import ROUTE_FORMAT_SAMPLE, XINGGUANG_MAX_POINTS, format_xingguang_route
@@ -27,8 +27,24 @@ class RouteExportDialog(QDialog):
         self.protocol_select = QComboBox(self)
         self.protocol_select.addItem("$PATH TXT（适用机具：华南农大星光农机）", "path_txt")
         self.protocol_select.addItem("作业路线 JSON V1.0（适用机具：自研星光农机）", "xingguang_json")
-        self.protocol_select.setCurrentIndex(self.protocol_select.findData(preferred_protocol))
+        allowed = set(available_protocols or ("path_txt", "xingguang_json"))
+        allowed &= {"path_txt", "xingguang_json"}
+        if not allowed:
+            allowed = {"path_txt", "xingguang_json"}
+        self._available_protocols = allowed
+        model = self.protocol_select.model()
+        for index in range(model.rowCount()):
+            item = model.item(index)
+            item.setEnabled(item.data(Qt.ItemDataRole.UserRole) in allowed)
+        selected = preferred_protocol if preferred_protocol in allowed else next(
+            protocol for protocol in ("path_txt", "xingguang_json") if protocol in allowed
+        )
+        self.protocol_select.setCurrentIndex(self.protocol_select.findData(selected))
         layout.addWidget(self.protocol_select)
+        self.protocol_hint = QLabel("协议由当前机具预设决定；不可用协议已禁用。")
+        self.protocol_hint.setWordWrap(True)
+        self.protocol_hint.setStyleSheet(f"color:{COLORS['text_dim']};")
+        layout.addWidget(self.protocol_hint)
         txt_rows = [
             f"$PATH,0,{index},{len(ROUTE_FORMAT_SAMPLE)},{latitude:.10f},{longitude:.10f},0,0,2*"
             for index, (longitude, latitude) in enumerate(ROUTE_FORMAT_SAMPLE)
@@ -550,6 +566,19 @@ class MachinePresetManagerDialog(QDialog):
         if action == "delete" and self._presets.get(key, {}).get("builtin"):
             QMessageBox.information(self, "内置预设", "内置预设不可删除，可编辑名称、协议与尺寸。")
             return
+        if action == "delete":
+            label = self._presets.get(key, {}).get("label", key)
+            answer = QMessageBox.question(
+                self,
+                "确认删除机具预设",
+                f"确定删除预设「{label}」吗？\n\n"
+                "只会删除这条预设记录，不会删除影像文件。删除或切换当前预设后，"
+                "已有路径需要重新规划。",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
         self.action = (action, key) if action != "add" else ("add", None)
         self.accept()
 
@@ -602,7 +631,6 @@ def _model_display_name(model):
     path = model.get("path", "") if isinstance(model, dict) else str(model or "")
     raw_name = model.get("name", "") if isinstance(model, dict) else ""
     base = os.path.basename(path or raw_name)
-    parent = os.path.basename(os.path.dirname(os.path.dirname(path))) if path else ""
     # YOLO runs usually store weights as <run>/weights/best.pt; show run · best.pt.
     if os.path.basename(os.path.dirname(path)).lower() == "weights":
         run_name = os.path.basename(os.path.dirname(os.path.dirname(path)))
@@ -653,6 +681,7 @@ class ModelImportDialog(QDialog):
             box = QCheckBox(f"{name}\n{path}")
             box.setChecked(checked)
             box.setToolTip(path)
+            box.stateChanged.connect(lambda _state: self._sync_accept_button())
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(item, box)
             hint = box.sizeHint()
@@ -661,14 +690,19 @@ class ModelImportDialog(QDialog):
         row = QHBoxLayout()
         btn_all = QPushButton("全选")
         btn_none = QPushButton("全不选")
-        btn_ok = QPushButton("加入选中模型")
+        self._accept_button = QPushButton("加入选中模型")
         btn_cancel = QPushButton("取消")
         btn_all.clicked.connect(lambda: self._set_all(Qt.Checked))
         btn_none.clicked.connect(lambda: self._set_all(Qt.Unchecked))
-        btn_ok.clicked.connect(self._accept_selected)
+        self._accept_button.clicked.connect(self._accept_selected)
         btn_cancel.clicked.connect(self.reject)
-        row.addWidget(btn_all); row.addWidget(btn_none); row.addStretch(); row.addWidget(btn_ok); row.addWidget(btn_cancel)
+        row.addWidget(btn_all)
+        row.addWidget(btn_none)
+        row.addStretch()
+        row.addWidget(self._accept_button)
+        row.addWidget(btn_cancel)
         lo.addLayout(row)
+        self._sync_accept_button()
 
     def _set_all(self, state):
         checked = state == Qt.Checked
@@ -676,6 +710,14 @@ class ModelImportDialog(QDialog):
             box = self.list_widget.itemWidget(self.list_widget.item(i))
             if box is not None:
                 box.setChecked(checked)
+        self._sync_accept_button()
+
+    def _sync_accept_button(self):
+        self._accept_button.setEnabled(any(
+            (self.list_widget.itemWidget(self.list_widget.item(i)) is not None
+             and self.list_widget.itemWidget(self.list_widget.item(i)).isChecked())
+            for i in range(self.list_widget.count())
+        ))
 
     def _accept_selected(self):
         self.selected_models = []
@@ -684,6 +726,8 @@ class ModelImportDialog(QDialog):
             box = self.list_widget.itemWidget(item)
             if box is not None and box.isChecked():
                 self.selected_models.append(item.data(Qt.UserRole))
+        if not self.selected_models:
+            return
         self.accept()
 
 
@@ -705,30 +749,37 @@ class ModelManagerDialog(QDialog):
         lo.setSpacing(8)
         lo.addWidget(QLabel("选择 YOLO 模型权重文件 (.pt)："))
         self.list_widget = QListWidget()
-        for model in self._models:
+        current_row = -1
+        for row_index, model in enumerate(self._models):
             name = model.get("name") or os.path.basename(model.get("path", ""))
             path = model.get("path", "")
             item = QListWidgetItem(f"{name}  ({os.path.basename(path) if path else '未指定'})")
             item.setData(Qt.UserRole, path)
             if path == self._current_path:
-                item.setSelected(True)
+                current_row = row_index
             self.list_widget.addItem(item)
+        if current_row >= 0:
+            self.list_widget.setCurrentRow(current_row)
         lo.addWidget(self.list_widget)
         row = QHBoxLayout()
         btn_add = QPushButton("添加模型文件")
         btn_folder = QPushButton("导入模型文件夹")
-        btn_ok = QPushButton("确定")
+        self._accept_button = QPushButton("确定")
         btn_cancel = QPushButton("取消")
         btn_add.clicked.connect(self._add_model)
         btn_folder.clicked.connect(self._add_model_folder)
-        btn_ok.clicked.connect(self._accept_selected)
+        self._accept_button.clicked.connect(self._accept_selected)
         btn_cancel.clicked.connect(self.reject)
         row.addWidget(btn_add)
         row.addWidget(btn_folder)
         row.addStretch()
-        row.addWidget(btn_ok)
+        row.addWidget(self._accept_button)
         row.addWidget(btn_cancel)
         lo.addLayout(row)
+        self.list_widget.currentItemChanged.connect(
+            lambda _current, _previous: self._sync_accept_button()
+        )
+        self._sync_accept_button()
 
     def _add_model(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择模型权重", "", "PyTorch (*.pt);;All files (*)")
@@ -737,6 +788,7 @@ class ModelManagerDialog(QDialog):
             item.setData(Qt.UserRole, path)
             self.list_widget.addItem(item)
             self.list_widget.setCurrentItem(item)
+            self._sync_accept_button()
 
 
     def _add_model_folder(self):
@@ -768,12 +820,18 @@ class ModelManagerDialog(QDialog):
                     first_new = item
             if first_new is not None:
                 self.list_widget.setCurrentItem(first_new)
+            self._sync_accept_button()
 
     def _accept_selected(self):
         item = self.list_widget.currentItem()
         if item:
             self.selected_path = item.data(Qt.UserRole)
+        if not self.selected_path:
+            return
         self.accept()
+
+    def _sync_accept_button(self):
+        self._accept_button.setEnabled(self.list_widget.currentItem() is not None)
 
 
 class SettingsDialog(QDialog):

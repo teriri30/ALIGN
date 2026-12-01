@@ -11331,7 +11331,11 @@ class MainWindow(QMainWindow):
         if machine_key not in presets:
             machine_key = machine_for_strategy(self.state.turn_strategy, presets)
         protocol = preset_protocol(machine_key, presets)
-        dialog = RouteExportDialog(self, preferred_protocol=protocol)
+        dialog = RouteExportDialog(
+            self,
+            preferred_protocol=protocol,
+            available_protocols=(protocol,),
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if dialog.protocol() != protocol:
