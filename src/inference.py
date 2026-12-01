@@ -33,7 +33,7 @@ from runtime_paths import resolve_model_path
 # conversion at the external-library boundary.  v3 passed RGB directly and its
 # cached masks must be recomputed.
 # DECISION-005: keep application arrays RGB and adapt once at the Ultralytics boundary.
-INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v8-overlap-fusion-context-conservative"
+INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v9-valid-output-footprint"
 
 
 INFERENCE_DEFAULT_BATCH_SIZE = 8
@@ -805,7 +805,7 @@ class InferenceRunner:
         scientific resolution. A failed tile fails the complete inference.
         """
         from rasterio.windows import Window
-        from raster_preprocessing import EmptyRasterWindowError, read_rgb_raster
+        from raster_preprocessing import EmptyRasterWindowError, read_raster_output_validity, read_rgb_raster
 
         capture_sz = int(self.cfg.TILE_CAPTURE_SIZE)
         overlap = min(max(float(self.cfg.TILE_OVERLAP), 0.0), 0.95)
@@ -1051,6 +1051,13 @@ class InferenceRunner:
             tile_probability_acc,
             threshold=tile_mask_threshold,
         )
+        output_valid, validity_basis = read_raster_output_validity(
+            src, window=Window(x0_src, y0_src, crop_w, crop_h), out_shape=(out_h, out_w),
+        )
+        preprocessing["output_validity_basis"] = validity_basis
+        preprocessing["output_valid_pixels"] = int(np.count_nonzero(output_valid))
+        preprocessing["primary_outside_validity_pixels"] = int(np.count_nonzero(out_mask[~output_valid]))
+        out_mask[~output_valid] = 0
         preprocessing["primary_mask_pixels"] = int(np.count_nonzero(out_mask))
         self.log.info(
             "原始切片概率融合完成: "
@@ -1252,6 +1259,9 @@ class InferenceRunner:
             display_x_m = source_x_m * float(crop_w) / max(float(out_w), 1.0)
             display_y_m = source_y_m * float(crop_h) / max(float(out_h), 1.0)
             display_mpp = math.sqrt(max(display_x_m * display_y_m, 1e-12))
+            support_votes[~output_valid] = 0
+            boundary_votes[~output_valid] = 0
+            coverage_votes[~output_valid] = 0
             out_mask, context_diagnostics = _fuse_context_evidence(
                 out_mask,
                 support_votes,
@@ -1269,6 +1279,7 @@ class InferenceRunner:
                 separator_min_votes=int(model_cfg.get("orthomosaic_context_separator_min_votes", 2)),
                 separator_min_length_m=float(model_cfg.get("orthomosaic_context_separator_min_length_m", 1.50)),
             )
+            out_mask[~output_valid] = 0
             preprocessing.update({
                 "context_capture_size": int(context_capture),
                 "context_resize_to": int(TiledInference.INFER_SIZE),
@@ -1294,7 +1305,7 @@ class InferenceRunner:
         try:
             import rasterio
             from rasterio.windows import Window
-            from raster_preprocessing import read_rgb_raster
+            from raster_preprocessing import read_raster_output_validity, read_rgb_raster
 
             if not field_boundary or len(field_boundary) < 3:
                 self._update(status_message="推理失败：请先圈选田块", inference_running=False)
@@ -1386,11 +1397,17 @@ class InferenceRunner:
                     local_mask_pts[:, 0] -= x0_d
                     local_mask_pts[:, 1] -= y0_d
                 else:
+                    source_window = Window(x0_src, y0_src, crop_w, crop_h)
                     crop_img, preprocessing = read_rgb_raster(
                         src,
-                        window=Window(x0_src, y0_src, x1_src - x0_src, y1_src - y0_src),
+                        window=source_window,
                         config=self.cfg.section("raster_preprocessing"),
                     )
+                    output_valid, validity_basis = read_raster_output_validity(
+                        src, window=source_window, out_shape=(out_h, out_w),
+                    )
+                    preprocessing["output_validity_basis"] = validity_basis
+                    preprocessing["output_valid_pixels"] = int(np.count_nonzero(output_valid))
                     crop_img_shape = crop_img.shape[:2]
                     local_mask_pts = pts_source.copy()
                     local_mask_pts[:, 0] -= x0_src
@@ -1478,6 +1495,12 @@ class InferenceRunner:
                 mask = crop_mask_src
             else:
                 mask = cv2.resize(crop_mask_src, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+            if crop_pixels <= max_crop_pixels or max_crop_pixels <= 0:
+                preprocessing["primary_outside_validity_pixels"] = int(np.count_nonzero(mask[~output_valid]))
+                mask[~output_valid] = 0
+            if not np.any(mask):
+                self._update(status_message="推理失败：有效影像区域内掩膜为空", inference_running=False)
+                return
             boundary_meta = [[float(px), float(py)] for px, py in (self.state.field_boundary or [])]
             from provenance import file_sha256, make_stage_record
             source_sha256 = str(getattr(self.state, "source_sha256", "") or "")

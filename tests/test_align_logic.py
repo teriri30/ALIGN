@@ -953,6 +953,9 @@ def test_source_tif_inference_streams_oversized_crop_at_source_tile_size(monkeyp
         colorinterp = ()
         nodatavals = (None, None, None)
 
+        def dataset_mask(self, *, window, out_shape, resampling):
+            return np.full(out_shape, 255, dtype=np.uint8)
+
         def __enter__(self):
             return self
 

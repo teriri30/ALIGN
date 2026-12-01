@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 
 def test_model_engine_adapts_rgb_to_ultralytics_bgr_numpy_contract():
@@ -75,8 +76,11 @@ def test_source_tif_inference_keeps_rgb_channel_order(monkeypatch):
         lambda *args, **kwargs: (source_tile.copy(), {"fake": True}),
     )
 
+    source = SimpleNamespace(
+        colorinterp=(), dataset_mask=lambda **kw: np.full(kw["out_shape"], 255, dtype=np.uint8),
+    )
     result, preprocessing = runner._run_source_tif_tiles(
-        object(),
+        source,
         x0_src=0,
         y0_src=0,
         crop_w=640,
@@ -103,6 +107,52 @@ def test_source_tile_blend_weight_prefers_tile_centres_and_keeps_edge_support():
     assert weight[0, 0] >= 0.05
     assert np.isclose(weight[0, 0], weight[-1, -1], atol=1e-6)
     assert np.isclose(weight[0, -1], weight[-1, 0], atol=1e-6)
+
+
+@pytest.mark.parametrize("crop_limit", [1, 36_000_000])
+def test_geotiff_inference_excludes_transparent_output_pixels(tmp_path, monkeypatch, crop_limit):
+    import rasterio
+    from rasterio.enums import ColorInterp
+    from rasterio.transform import from_origin
+
+    from inference import InferenceRunner
+    from state import AppState
+
+    tif = tmp_path / "transparent.tif"
+    with rasterio.open(
+        tif, "w", driver="GTiff", width=96, height=64, count=4,
+        dtype="uint8", nodata=0, transform=from_origin(500000, 3400000, 0.02, 0.02),
+    ) as dst:
+        dst.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue, ColorInterp.alpha)
+        values = np.full((4, 64, 96), 110, dtype=np.uint8)
+        values[3, :, :32] = 0  # RGB has data under the transparent margin.
+        values[:3, 32:, 64:] = 0  # Black RGB is still valid under opaque alpha.
+        dst.write(values)
+
+    class AllForegroundEngine(_FakeEngine):
+        def predict(self, images, conf=None, iou=None):
+            tiles = images if isinstance(images, list) else [images]
+            result = SimpleNamespace(masks=SimpleNamespace(data=SimpleNamespace(
+                cpu=lambda: SimpleNamespace(numpy=lambda: np.ones((1, 64, 64), dtype=np.float32)),
+            )))
+            return [result for _ in tiles]
+
+    boundary = [(0, 0), (47, 0), (47, 31), (0, 31)]
+    state = AppState()
+    state.tif_path = str(tif)
+    state.field_boundary = boundary
+    runner = InferenceRunner(state, AllForegroundEngine(), geo=None)
+    defaults = runner.cfg.snapshot()
+    monkeypatch.setattr(runner.cfg, "section", lambda name: {
+        **defaults.get(name, {}),
+        **({"max_source_crop_pixels": crop_limit} if name == "model" else {}),
+    })
+    runner._run_from_tif(str(tif), (32, 48), boundary)
+
+    assert state.inference_done, state.status_message
+    assert not state.mask_raw[:, :16].any()
+    assert state.mask_raw[:, 16:].all()
+    assert state.raster_preprocessing["output_validity_basis"] == "alpha"
 
 
 def test_fused_probability_uses_explicit_threshold():

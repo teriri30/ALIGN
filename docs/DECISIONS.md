@@ -91,6 +91,7 @@
 - `read_rgb_raster` 返回数组已经是 RGB，reUI 内部和切片融合过程始终保持 RGB。
 - 当前 Ultralytics 8.x 将 `numpy.ndarray` 解释为 OpenCV BGR，并在 `BasePredictor.preprocess` 内转换为 RGB；因此只能由 `ModelEngine.predict` 在外部库边界执行一次 RGB→BGR 适配，其他推理入口不得自行交换通道。
 - NoData 不得进入有效像素统计。
+- 正射推理输出的空间覆盖优先由 GeoTIFF 声明的 alpha 波段确定，无 alpha 时采用数据集掩膜。透明像素不得进入最终识别掩膜。
 - 原生 8 位数据保持字节值；非 8 位处理规则必须版本化。
 - 非有限元数据写入 provenance 时规范为 `null`。
 

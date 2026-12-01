@@ -155,3 +155,17 @@ def read_rgb_raster(
         ],
     })
     return rgb, metadata
+
+
+def read_raster_output_validity(dataset, *, window, out_shape) -> tuple[np.ndarray, str]:
+    """Sample the source footprint on the inference output grid."""
+    from rasterio.enums import Resampling
+
+    names = _band_names(dataset.colorinterp)
+    kwargs = {"window": window, "out_shape": out_shape, "resampling": Resampling.nearest}
+    if "alpha" in names:
+        # Rasterio's nodata mask can shadow alpha and confuse opaque black RGB
+        # with transparent pixels. The declared alpha carries the footprint.
+        alpha = dataset.read(names.index("alpha") + 1, **kwargs)
+        return np.isfinite(alpha) & (alpha > 0), "alpha"
+    return dataset.dataset_mask(**kwargs) > 0, "dataset_mask"
