@@ -33,7 +33,7 @@ from runtime_paths import resolve_model_path
 # conversion at the external-library boundary.  v3 passed RGB directly and its
 # cached masks must be recomputed.
 # DECISION-005: keep application arrays RGB and adapt once at the Ultralytics boundary.
-INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v9-valid-output-footprint"
+INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v10-context-unpadding"
 
 
 INFERENCE_DEFAULT_BATCH_SIZE = 8
@@ -1152,6 +1152,16 @@ class InferenceRunner:
                     dx1, dy1 = min(out_w, dx1), min(out_h, dy1)
                     if dx1 > dx0 and dy1 > dy0:
                         size = (dx1 - dx0, dy1 - dy0)
+                        # Context inference sees the entire padded square resized
+                        # to INFER_SIZE. Undo that resize before dropping padding.
+                        if sw < context_capture or sh < context_capture:
+                            context_size = (context_capture, context_capture)
+                            tile_support = cv2.resize(
+                                tile_support, context_size, interpolation=cv2.INTER_NEAREST,
+                            )[:sh, :sw]
+                            tile_boundary = cv2.resize(
+                                tile_boundary, context_size, interpolation=cv2.INTER_NEAREST,
+                            )[:sh, :sw]
                         projected_support = cv2.resize(
                             tile_support,
                             size,

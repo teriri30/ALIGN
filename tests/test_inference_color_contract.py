@@ -109,6 +109,45 @@ def test_source_tile_blend_weight_prefers_tile_centres_and_keeps_edge_support():
     assert np.isclose(weight[0, -1], weight[-1, 0], atol=1e-6)
 
 
+def test_context_recovery_maps_unpadded_source_coordinates(monkeypatch):
+    from rasterio.transform import from_origin
+
+    import inference
+    from state import AppState
+
+    class ContextEngine(_FakeEngine):
+        def predict(self, images, conf=None, iou=None):
+            mask = np.zeros((1, 640, 640), dtype=np.float32)
+            if conf == 0.25:
+                mask[:, 96:128, 96:128] = 1
+            else:
+                # The context image was reduced from a padded 1280px square.
+                # The second region lies entirely in the reflected padding.
+                mask[:, 48:112, 48:112] = 1
+                mask[:, 400:520, 400:520] = 1
+            result = SimpleNamespace(masks=SimpleNamespace(data=SimpleNamespace(
+                cpu=lambda: SimpleNamespace(numpy=lambda: mask),
+            )))
+            return [result for _ in images]
+
+    runner = inference.InferenceRunner(AppState(), ContextEngine(), geo=None)
+    runner._update = lambda **_kwargs: True
+    monkeypatch.setattr(
+        "raster_preprocessing.read_rgb_raster",
+        lambda *args, **kwargs: (np.full((480, 640, 3), 100, dtype=np.uint8), {}),
+    )
+    source = SimpleNamespace(
+        transform=from_origin(500000, 3400000, 0.001, 0.001),
+        colorinterp=(),
+        dataset_mask=lambda **kw: np.full(kw["out_shape"], 255, dtype=np.uint8),
+    )
+    result, _ = runner._run_source_tif_tiles(source, 0, 0, 640, 480, 640, 480)
+
+    expected = np.zeros((480, 640), dtype=np.uint8)
+    expected[96:224, 96:224] = 255
+    np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.parametrize("crop_limit", [1, 36_000_000])
 def test_geotiff_inference_excludes_transparent_output_pixels(tmp_path, monkeypatch, crop_limit):
     import rasterio
