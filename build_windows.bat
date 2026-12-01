@@ -52,6 +52,15 @@ if "%BUILD_PYTEST_BASETEMP%"=="" (
   set "BUILD_PYTEST_BASETEMP=%TEMP%\align-pytest-%RANDOM%-%RANDOM%"
   set "BUILD_PYTEST_BASETEMP_OWNED=1"
 )
+rem pytest creates per-test directories and temporary files below this path.
+rem A deep Hermes/CI path can therefore exceed Windows' path limit even when
+rem the supplied directory itself exists.  Fall back to the short user TEMP
+rem path instead of letting the release build fail with misleading test errors.
+if not "%BUILD_PYTEST_BASETEMP:~80,1%"=="" (
+  echo [WARN] ALIGN_PYTEST_BASETEMP is too long; using a short TEMP path.
+  set "BUILD_PYTEST_BASETEMP=%TEMP%\align-pytest-%RANDOM%-%RANDOM%"
+  set "BUILD_PYTEST_BASETEMP_OWNED=1"
+)
 if exist "%BUILD_PYTEST_BASETEMP%" rmdir /S /Q "%BUILD_PYTEST_BASETEMP%"
 mkdir "%BUILD_PYTEST_BASETEMP%"
 if errorlevel 1 exit /b 1
@@ -98,8 +107,8 @@ rem 改名老账：reUI 时期的产物不在上面的删除范围内，留着�
 rem （2026-10-23 实际发生过：设置/主题按钮还是小尺寸）。
 if exist reUI.exe del /F /Q reUI.exe
 if exist reUI-Windows-x64.zip del /F /Q reUI-Windows-x64.zip
-if exist disteUI rmdir /S /Q disteUI
-if exist buildeUI rmdir /S /Q buildeUI
+if exist dist/reUI rmdir /S /Q dist/reUI
+if exist build/reUI rmdir /S /Q build/reUI
 robocopy "dist\align" "." /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
 if errorlevel 8 exit /b 1
 rem Verify the published root EXE against the staging copy; the [verify]
