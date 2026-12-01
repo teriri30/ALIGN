@@ -33,7 +33,7 @@ from runtime_paths import resolve_model_path
 # conversion at the external-library boundary.  v3 passed RGB directly and its
 # cached masks must be recomputed.
 # DECISION-005: keep application arrays RGB and adapt once at the Ultralytics boundary.
-INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v10-context-unpadding"
+INFERENCE_PIPELINE_VERSION = "source-tif-sahi-v11-context-recovery-connectivity"
 
 
 INFERENCE_DEFAULT_BATCH_SIZE = 8
@@ -321,6 +321,28 @@ def _filter_context_separators(
     return filtered
 
 
+def _keep_attached_context_recovery(primary: np.ndarray, candidate: np.ndarray) -> np.ndarray:
+    ys, xs = np.nonzero(candidate)
+    if not ys.size:
+        return candidate
+    primary_count, labels = cv2.connectedComponents(primary, connectivity=8)
+    count, patches = cv2.connectedComponents(candidate.astype(np.uint8), connectivity=8)
+    patch_ids = patches[ys, xs]
+    labels = np.pad(labels, 1)
+    lowest = np.full(ys.size, primary_count, dtype=np.int32)
+    highest = np.zeros(ys.size, dtype=np.int32)
+    for dy, dx in ((0, 0), (0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1), (2, 2)):
+        neighbor = labels[ys + dy, xs + dx]
+        np.minimum(lowest, neighbor, out=lowest, where=neighbor > 0)
+        np.maximum(highest, neighbor, out=highest)
+    # Component IDs are arbitrary; matching extrema means exactly one owner.
+    first = np.full(count, primary_count, dtype=np.int32)
+    last = np.zeros(count, dtype=np.int32)
+    np.minimum.at(first, patch_ids, lowest)
+    np.maximum.at(last, patch_ids, highest)
+    return ((first == last) & (last > 0))[patches]
+
+
 def _fuse_context_evidence(
     primary_mask: np.ndarray,
     support_votes: np.ndarray,
@@ -350,9 +372,9 @@ def _fuse_context_evidence(
         1.0,
         float(recovery_distance_m) / max(float(meters_per_pixel), 1e-9),
     )
-    recovered = contextual_support & (primary == 0) & (distance_px <= recovery_radius_px)
+    recovery_candidate = contextual_support & (primary == 0) & (distance_px <= recovery_radius_px)
     combined = primary.copy()
-    combined[recovered] = 255
+    combined[recovery_candidate] = 255
 
     separator_candidate = (
         (np.asarray(boundary_votes) >= max(1, int(separator_min_votes)))
@@ -370,9 +392,16 @@ def _fuse_context_evidence(
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
             iterations=1,
         )
-        combined[separator > 0] = 0
+    # DECISION-004/009: recovery may extend exactly one existing region. A
+    # patch that joins separate primary regions can erase real separation
+    # even when no context boundary qualifies as a separator.
+    recovered = _keep_attached_context_recovery(primary, recovery_candidate & (separator == 0))
+    combined = primary
+    combined[recovered] = 255
+    combined[separator > 0] = 0
     diagnostics = {
         "context_recovered_pixels": int(np.count_nonzero(recovered)),
+        "context_recovery_rejected_pixels": int(np.count_nonzero(recovery_candidate & ~recovered)),
         "context_separator_pixels": int(np.count_nonzero(separator)),
     }
     return combined, diagnostics
@@ -1304,6 +1333,7 @@ class InferenceRunner:
                 "context evidence fusion complete: "
                 f"tiles={context_valid}/{context_total}, "
                 f"recovered={context_diagnostics['context_recovered_pixels']}px, "
+                f"rejected={context_diagnostics['context_recovery_rejected_pixels']}px, "
                 f"separators={context_diagnostics['context_separator_pixels']}px"
             )
         return out_mask, preprocessing

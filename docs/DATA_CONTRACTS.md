@@ -76,6 +76,7 @@
 - 实例接触边界需获得跨切片重复支持，并通过米制长度和主方向一致性筛选；单个切片外轮廓不能切断作业带。
 - 正射识别掩膜以源 GeoTIFF 映射到输出网格的有效覆盖范围为界。优先用声明的 alpha 波段判定覆盖范围，无 alpha 时使用数据集掩膜。推理 provenance 记录有效区依据、有效像素数及裁除前的越界前景像素数。该约束适用于流式切片和内存内裁剪路径（`source-tif-sahi-v9-valid-output-footprint`）。
 - 流式上下文切片在源窗口小于上下文边长时，先把预测还原到补边后的源坐标，去掉反射补边，再把前景和实例边界投票映射到输出网格（`source-tif-sahi-v10-context-unpadding`）。
+- 上下文补漏按 8 邻域分块，每个补漏块必须只与一个主掩膜连通区域接触。未接触或跨区域的补漏块不予合入。`context_recovered_pixels` 记录实际保留的补漏像素，`context_recovery_rejected_pixels` 记录候选中未保留的像素（`source-tif-sahi-v11-context-recovery-connectivity`）。
 
 ### 种植区域分类、分区直线生成与全田转弯（DECISION-017）
 

@@ -295,3 +295,29 @@ def test_context_fusion_default_requires_repeated_support():
 
     assert diagnostics["context_recovered_pixels"] == 0
     assert np.count_nonzero(fused) == 0
+
+
+def test_context_recovery_preserves_primary_regions_with_diagonal_contact():
+    """DECISION-004/009: recovery can extend one region but cannot join two."""
+    from inference import _fuse_context_evidence
+
+    primary = np.zeros((24, 32), dtype=np.uint8)
+    primary[3:12, 3:10] = 255
+    primary[12:21, 12:19] = 255
+    coverage = np.full(primary.shape, 2, dtype=np.uint16)
+    support = np.zeros_like(coverage)
+    support[11, 10:12] = 2  # Reaches the second component diagonally.
+    support[3:8, 10:12] = 2  # A separate, single-region edge extension.
+    support[5, 0] = 2  # Within range, but detached from either primary region.
+
+    fused, diagnostics = _fuse_context_evidence(
+        primary, support, np.zeros_like(coverage), coverage,
+        meters_per_pixel=0.1, recovery_distance_m=0.4,
+    )
+
+    assert np.all(fused[primary > 0] == 255)
+    assert np.all(fused[11, 10:12] == 0)
+    assert fused[5, 0] == 0
+    assert np.all(fused[3:8, 10:12] == 255)
+    assert diagnostics["context_recovered_pixels"] == 10
+    assert diagnostics["context_recovery_rejected_pixels"] == 3
