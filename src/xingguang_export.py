@@ -115,14 +115,25 @@ def validate_xingguang_filename(path):
         raise ValueError("星光文件名仅允许汉字、英文字母、数字、下划线和连字符，扩展名须为 .json")
 
 
+def suggest_xingguang_route_path(directory, *, date):
+    """Derive a new route filename without renaming or creating the directory."""
+    directory = Path(directory)
+    label = re.sub(r"[^\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9_-]+", "_", directory.name)
+    label = label[:64].strip("_-")
+    base = f"作业路线_{label}_{date}" if label else f"作业路线_{date}"
+    path = directory / f"{base}.json"
+    index = 2
+    while os.path.lexists(path):
+        path = directory / f"{base}_{index:02d}.json"
+        index += 1
+    return path
+
+
 def write_xingguang_route(path, points):
     path = Path(path)
     validate_xingguang_filename(path)
     text = format_xingguang_route(points)
     expected = _decode_route(text)
-    for other in path.parent.iterdir():
-        if other != path and other.suffix.lower() == ".json" and other.is_file():
-            raise ValueError(f"保存位置已有 {other.name}。每个导入目录只放一个路线 JSON，请选择独立目录。")
     with path.open("x", encoding="utf-8", newline="\n") as handle:
         try:
             handle.write(text)

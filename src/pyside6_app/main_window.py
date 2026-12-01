@@ -129,6 +129,7 @@ class MainWindow(QMainWindow):
         # operator changed the save dialog from the TIFF directory to Desktop.
         self._diagnostic_export_dirs: dict = {}
         self._snapshot_directory: str = ""
+        self._xingguang_export_directory: str = ""
         self._pipeline_result: Optional[dict] = None
         # Transient visual-only route retained while a changed service point is
         # waiting for formal replanning.  It is deliberately not part of
@@ -11390,7 +11391,7 @@ class MainWindow(QMainWindow):
         from runtime_paths import user_data_root
         from xingguang_export import XINGGUANG_FORMAT, write_xingguang_route
 
-        route_file = Path(path).resolve()
+        route_file = Path(path).absolute()
         coordinates = [(point["lon"], point["lat"]) for point in points]
         # DECISION-001/075: keep verified audit evidence outside the import folder.
         audit_root = user_data_root() / "export-audit" / "xingguang"
@@ -11430,29 +11431,33 @@ class MainWindow(QMainWindow):
         return str(manifest)
 
     def _on_export_xingguang_route(self):
+        from xingguang_export import suggest_xingguang_route_path
+
         try:
             result, preview_points, boundary, _geometry = self._prepare_xingguang_export()
             reference_point = self._export_reference_point(result)
             preview = XingguangRoutePreviewDialog(preview_points, boundary, self, reference_point=reference_point)
             if preview.exec() != QDialog.DialogCode.Accepted:
                 return
-            default_name = f"作业路线_{datetime.date.today():%Y%m%d}.json"
-            path, _ = QFileDialog.getSaveFileName(self, "导出星光农机作业路线", default_name, "JSON (*.json)")
-            if not path:
+            start_directory = self._xingguang_export_directory
+            if not os.path.isdir(start_directory):
+                start_directory = os.path.dirname(os.path.abspath(self._tif_path)) if self._tif_path else ""
+            directory = QFileDialog.getExistingDirectory(self, "选择星光作业路线保存目录", start_directory)
+            if not directory:
                 return
-            if not os.path.splitext(path)[1]:
-                path += ".json"
             path_result, points, current_boundary, geometry = self._prepare_xingguang_export()
             if (
                 points != preview_points or current_boundary != boundary
                 or self._export_reference_point(path_result) != reference_point
             ):
                 raise ValueError("路线、田块边界或取点基准已变化，请重新预览后导出")
+            path = suggest_xingguang_route_path(directory, date=f"{datetime.date.today():%Y%m%d}")
             manifest = self._write_xingguang_export(path, path_result, points, geometry)
+            self._xingguang_export_directory = directory
             self.log_panel.success(f"已导出星光 JSON V1.0：{path}。校验清单已归档：{manifest}")
-            self.lbl_status.setText("星光农机作业路线导出完成")
+            self.lbl_status.setText(f"已导出：{path.name}")
         except FileExistsError:
-            self._show_geo_export_error("星光 JSON", ValueError("路线文件已存在，请选择新的独立目录"))
+            self._show_geo_export_error("星光 JSON", ValueError("保存时出现同名文件，请在原目录重新导出"))
         except Exception as exc:
             self._show_geo_export_error("星光 JSON", exc)
 

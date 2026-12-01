@@ -442,17 +442,85 @@ def test_xingguang_rejects_skipped_points_before_writing(tmp_path):
     assert not destination.exists()
 
 
-def test_xingguang_requires_a_directory_without_other_json_routes(tmp_path):
-    """DECISION-075: a delivery directory must contain a single route file."""
-    from xingguang_export import write_xingguang_route
+def test_xingguang_allows_continuous_named_routes_in_the_same_folder(tmp_path):
+    from xingguang_export import suggest_xingguang_route_path, write_xingguang_route
 
-    previous = tmp_path / "previous.JSON"
-    previous.write_bytes(b"previous route")
-    route = tmp_path / "path.json"
-    with pytest.raises(ValueError, match=r"previous\.JSON.*目录"):
-        write_xingguang_route(route, SAMPLE)
-    assert not route.exists()
-    assert previous.read_bytes() == b"previous route"
+    first = suggest_xingguang_route_path(tmp_path, date="20261201")
+    assert first.name == f"作业路线_{tmp_path.name}_20261201.json"
+    write_xingguang_route(first, SAMPLE)
+
+    second = suggest_xingguang_route_path(tmp_path, date="20261201")
+    assert second.name == f"作业路线_{tmp_path.name}_20261201_02.json"
+    write_xingguang_route(second, SAMPLE[::-1])
+
+    assert first.exists() and second.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+def test_xingguang_route_filename_sanitizes_folder_name(tmp_path):
+    from xingguang_export import suggest_xingguang_route_path, validate_xingguang_filename
+
+    folder = tmp_path / "田块 A (东区)"
+    folder.mkdir()
+    route = suggest_xingguang_route_path(folder, date="20261201")
+    assert route.name == "作业路线_田块_A_东区_20261201.json"
+    validate_xingguang_filename(route)
+
+
+def test_xingguang_chooses_folder_and_writes_one_new_route_per_export(tmp_path, monkeypatch):
+    from datetime import date
+    from PySide6.QtWidgets import QDialog
+    from integrity_check import verify_manifest
+    from provenance import file_sha256, make_stage_record
+    from pyside6_app import main_window
+    from xingguang_export import format_xingguang_route, read_xingguang_route
+
+    app = QApplication.instance() or QApplication([])
+    data_root = tmp_path / "app-data"
+    monkeypatch.setenv("ALIGN_USER_DATA_DIR", str(data_root))
+    window = main_window.MainWindow()
+    source = tmp_path / "image.tif"
+    source.write_bytes(b"manifest fixture")
+    window._tif_path = str(source)
+    window.state.source_sha256 = file_sha256(source)
+    folder = tmp_path / "东区田块"
+    for stage in ("inference", "mask", "path"):
+        setattr(window.state, f"{stage}_provenance", make_stage_record(stage, "test", {}, []))
+    folder.mkdir()
+    previous = folder / "previous.JSON"
+    previous.write_bytes(format_xingguang_route(SAMPLE[::-1]).encode("utf-8"))
+    original = previous.read_bytes()
+
+    points = [_point(*coordinate, i * 10, 0) for i, coordinate in enumerate(SAMPLE)]
+    monkeypatch.setattr(window, "_prepare_xingguang_export", lambda: ({}, points, [], {}))
+    monkeypatch.setattr(main_window.XingguangRoutePreviewDialog, "exec", lambda self: QDialog.Accepted)
+    picker_starts = []
+    selections = iter([str(folder), str(folder), ""])
+
+    def choose(_parent, _title, directory=""):
+        picker_starts.append(Path(directory))
+        return next(selections)
+
+    monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", choose)
+    errors = []
+    monkeypatch.setattr(window, "_show_geo_export_error", lambda _name, error: errors.append(error))
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *args: ("", ""))
+
+    try:
+        for _ in range(3):
+            window._on_export_xingguang_route()
+        assert not errors
+        assert picker_starts == [tmp_path, folder, folder]
+        base = f"作业路线_东区田块_{date.today():%Y%m%d}"
+        routes = [folder / f"{base}.json", folder / f"{base}_02.json"]
+        assert set(folder.iterdir()) == {previous, *routes}
+        assert previous.read_bytes() == original
+        assert all(read_xingguang_route(path) == SAMPLE for path in routes)
+        manifests = list((data_root / "export-audit" / "xingguang").rglob("*.manifest.json"))
+        assert {path.name for path in manifests} == {path.name + ".manifest.json" for path in routes}
+        assert all(verify_manifest(path) == [] for path in manifests)
+    finally:
+        window.close()
 
 
 def test_xingguang_enforces_1000_point_limit_at_preview_write_and_readback(tmp_path):
