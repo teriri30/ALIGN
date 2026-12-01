@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QSizePolicy,
 )
 from pyside6_app.styles import COLORS, ui_font, scaled_px, FONT_FAMILY_CSS
-from pyside6_app.task_state import TASK_ORDER
+from pyside6_app.task_state import TASK_ORDER, build_task_guidance
 from harvester_presets import (
     MACHINE_LABELS, MACHINE_PROTOCOLS, MACHINE_PROTOCOL_LABELS,
     SCAU_MACHINE, XINGGUANG_MACHINE, XINGGUANG_WAYPOINT_MODE,
@@ -968,6 +968,9 @@ class TaskPanel(QWidget):
         self._user_collapsed = False
         self._forbidden_count = 0
         self._forbidden_confirmed = False
+        self._guidance_target = ""
+        self._guidance_key = None
+        self._guidance_dismissed_key = None
         self._build_ui()
 
     def _build_ui(self):
@@ -1091,7 +1094,71 @@ class TaskPanel(QWidget):
             card.toggled.connect(lambda _checked=False, i=idx - 1: self._on_card_toggled(i))
             self._step_cards.append(card); bl.addWidget(card)
         bl.addStretch(); scroll.setWidget(body); lo.addWidget(scroll, 1)
+        # 阻塞时把「下一步点哪里」固定在任务栏底部，而不是只在某一行闪
+        # 2.6 秒。流程操作频繁、用户需要反复看当前位置时，底部提示比
+        # 每次弹模态框更合适；按钮仍可把视图直接定位到目标卡片。
+        self._guidance_bar = QFrame()
+        self._guidance_bar.setObjectName("taskGuidanceBar")
+        guidance_layout = QHBoxLayout(self._guidance_bar)
+        guidance_layout.setContentsMargins(10, 7, 8, 7)
+        guidance_layout.setSpacing(7)
+        self._guidance_label = QLabel("")
+        self._guidance_label.setWordWrap(True)
+        self._guidance_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._guidance_jump_btn = QPushButton("跳转")
+        self._guidance_jump_btn.setFixedWidth(52)
+        self._guidance_jump_btn.clicked.connect(self._jump_to_guidance)
+        self._guidance_clear_btn = QPushButton("×")
+        self._guidance_clear_btn.setFixedWidth(24)
+        self._guidance_clear_btn.setToolTip("关闭当前引导提示")
+        self._guidance_clear_btn.clicked.connect(self.clear_task_guidance)
+        guidance_layout.addWidget(self._guidance_label, 1)
+        guidance_layout.addWidget(self._guidance_jump_btn)
+        guidance_layout.addWidget(self._guidance_clear_btn)
+        lo.addWidget(self._guidance_bar)
+        self._guidance_bar.hide()
+        self._refresh_guidance_theme()
         self._refresh_cards()
+
+    def _refresh_guidance_theme(self):
+        self._guidance_bar.setStyleSheet(
+            f"#taskGuidanceBar{{background:{COLORS.get('bg_light', '#30343D')};"
+            f"border:1px solid {COLORS.get('orange', '#E8A33D')};border-radius:7px;}}"
+        )
+        self._guidance_label.setStyleSheet(
+            f"color:{COLORS.get('orange', '#E8A33D')};font-size:{scaled_px(12)}px;"
+            "font-weight:600;"
+        )
+        for button in (self._guidance_jump_btn, self._guidance_clear_btn):
+            button.setStyleSheet(
+                f"QPushButton{{background:{COLORS.get('accent', '#58A6FF')};"
+                f"color:{COLORS.get('on_accent', '#FFFFFF')};border:none;border-radius:5px;"
+                f"padding:3px 5px;font-size:{scaled_px(12)}px;}}"
+                f"QPushButton:hover{{background:{COLORS.get('accent_hover', '#78B7FF')};}}"
+            )
+
+    def show_task_guidance(self, blocked_task, blocker, *, force=False):
+        """Show a persistent, one-click location hint for a blocked action."""
+        guidance = build_task_guidance(blocked_task, blocker)
+        key = (guidance.blocked_task, str(blocker or ""), guidance.target_task)
+        if not force and key == self._guidance_dismissed_key:
+            return
+        self._guidance_target = guidance.target_task
+        self._guidance_key = key
+        self._guidance_label.setText(guidance.prompt)
+        self._refresh_guidance_theme()
+        self._guidance_bar.show()
+
+    def clear_task_guidance(self):
+        self._guidance_dismissed_key = self._guidance_key
+        self._guidance_target = ""
+        self._guidance_bar.hide()
+
+    def _jump_to_guidance(self):
+        target = self._guidance_target
+        if target:
+            self._expand_card_for_task(target)
+            self._ensure_card_visible(self._manual_step if self._manual_step is not None else 0)
 
     def _make_task_row(self, tid):
         """Create one task row and wire the three signals the panel owns."""
@@ -1345,6 +1412,7 @@ class TaskPanel(QWidget):
         if tid == "centerline_select":
             row = self._task_widgets.get(tid)
             if row is not None and getattr(row, "_blocker", ""):
+                self.show_task_guidance(tid, row._blocker, force=True)
                 row.flash_blocker(row._blocker)
                 return
             self._expand_card_for_task(tid)
@@ -1352,15 +1420,18 @@ class TaskPanel(QWidget):
         row = self._task_widgets.get(tid)
         if row is not None and getattr(row, "_blocker", ""):
             # 上一步未完成：不执行动作，只在这一行就地提示原因，几秒后复原。
-            # 这样"先完成X"只出现在用户真正想往前走的那个位置，而不是
-            # 每一行都复述一遍。
+            # 另外保留底部可持续查看的引导，用户可直接跳到目标卡片。
+            self.show_task_guidance(tid, row._blocker, force=True)
             row.flash_blocker(row._blocker)
             return
         if getattr(row, "_status_key", "") == "pending":
-            row.flash_blocker(getattr(row, "_blocker", "") or "请先完成前置步骤")
+            blocker = getattr(row, "_blocker", "") or "请先完成前置步骤"
+            self.show_task_guidance(tid, blocker, force=True)
+            row.flash_blocker(blocker)
             return
         sig = mapping.get(tid)
         if sig:
+            self.clear_task_guidance()
             if tid in {"entry", "exit", "unload"}:
                 self.entry_exit_toggle.emit(tid)
             else:
@@ -1375,6 +1446,7 @@ class TaskPanel(QWidget):
         if tid == "centerline_select":
             row = self._task_widgets.get(tid)
             if row is not None and getattr(row, "_blocker", ""):
+                self.show_task_guidance(tid, row._blocker, force=True)
                 row.flash_blocker(row._blocker)
                 return
             if row is not None and getattr(row, "_status_key", "") == "available":
@@ -1388,6 +1460,10 @@ class TaskPanel(QWidget):
         for index, group in enumerate(STEP_GROUPS):
             if tid in group["tasks"]:
                 self._manual_step = index
+                self._user_collapsed = False
+                for card_index, card in enumerate(self._step_cards):
+                    card.set_expanded(card_index == index, animate=False)
+                self._ensure_card_visible(index)
                 self._refresh_cards()
                 return
 
@@ -1490,6 +1566,30 @@ class TaskPanel(QWidget):
             self._applying_task_statuses = False
         self._sync_optional_summary()
         self._refresh_cards()
+        self._sync_task_guidance(statuses)
+
+    def _sync_task_guidance(self, statuses):
+        """Keep the next required click visible without interrupting the user.
+
+        A modal dialog would appear on every state refresh and interrupt long
+        operations.  The first actionable/pending task is therefore shown in
+        the bottom guide; clicking a blocked row still refreshes it with the
+        exact prerequisite.
+        """
+        for tid in TASK_ORDER:
+            status = statuses.get(tid)
+            if status is None or status.status == "done":
+                continue
+            if status.status == "in_progress":
+                self.clear_task_guidance()
+                return
+            if status.status == "available":
+                self.show_task_guidance(tid, None)
+                return
+            if status.status == "pending" and status.blocker:
+                self.show_task_guidance(tid, status.blocker)
+                return
+        self.clear_task_guidance()
 
     def _sync_optional_summary(self):
         """选填分组表头显示当前取值，收起时也能一眼看到有没有设。"""

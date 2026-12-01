@@ -1291,3 +1291,11 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
 - 取消 DECISION-075 中「保存目录只放一个路线 JSON」的桌面导出限制。用户直接选保存目录；目录不因导出而创建或改名。由目录名派生文件名 `作业路线_目录名_日期.json`，同名追加可用序号，独占创建以避免覆盖。会话内再次导出从最近成功的保存目录起步。
 - 每次只导出一份路线，清单仍在应用数据目录。航点、坐标、容量和几何校验不变。电脑可集中归档多个版本，终端导入仍按设备要求验证。
 - 回归：`tests/test_xingguang_export.py`，检查同目录重复导出、保留旧文件、取消不落盘、文件名合规及清单回读。
+
+## DECISION-080：阻塞步骤采用底部持续引导并支持一键定位（2026-12-01）
+
+- **场景**：用户点击尚未满足前置条件的步骤时，只在行内短暂显示「先完成 X」容易让用户继续寻找；每次弹模态框又会打断连续操作。
+- **决策**：任务面板采用「行内即时提示 + 底部持续引导」组合，不对普通步骤阻塞使用模态弹窗。底部显示「请点击：1. [目标步骤]」，提供「跳转」按钮直接展开并滚动到目标步骤，提供关闭按钮；用户再次点击被阻塞行时重新显示引导。后续若出现必须确认风险或清除数据的操作，仍使用独立确认弹窗。
+- **语义**：引导只定位软件内的下一步，不绕过任务状态、不放宽几何/协议/禁行区硬校验。完成目标步骤后，引导随状态刷新消失或更新到下一缺口；识别、掩膜处理、规划运行中不显示普通步骤引导。
+- **代码锚点**：`pyside6_app.task_state.build_task_guidance`、`pyside6_app.panels.TaskPanel.show_task_guidance`、`TaskPanel._jump_to_guidance`、`TaskPanel._sync_task_guidance`。
+- **测试锚点**：`tests/test_align_logic.py::test_task_guidance_builds_numbered_click_path_to_first_missing_step`、`test_task_panel_persistent_guidance_jumps_to_blocking_card`。

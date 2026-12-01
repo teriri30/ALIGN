@@ -42,6 +42,66 @@ TASK_LABELS: Dict[str, str] = {
     "export": "导出作业路线",
 }
 
+
+@dataclass(frozen=True)
+class TaskGuidance:
+    """A short, navigable instruction for a blocked workflow action."""
+
+    blocked_task: str
+    target_task: str
+    path: tuple[str, ...]
+    prompt: str
+
+
+# Blockers are deliberately short user-facing Chinese phrases, not task IDs.
+# Keep their mapping here so the guidance button still lands on the right card
+# when the wording says "设置并确认起点" instead of repeating the card title.
+_BLOCKER_TARGETS = {
+    "导入影像": "import_img",
+    "圈选田块": "draw_field",
+    "完成作物识别": "segment",
+    "完成掩膜优化": "process",
+    "生成作业线": "centerline_generate",
+    "选择作业线": "centerline_select",
+    "设置并确认起点": "entry",
+}
+
+
+def build_task_guidance(blocked_task: str, blocker: Optional[str] = None) -> TaskGuidance:
+    """Turn a task blocker into the one place the user should click next.
+
+    The status engine emits a single missing prerequisite. Keep the UI
+    instruction equally concrete; ``path`` remains a tuple so a future
+    multi-hop workflow can render numbered clickable steps without changing
+    the API.
+    """
+    blocked_task = str(blocked_task or "")
+    blocker_text = str(blocker or "")
+    target_task = next(
+        (
+            target
+            for phrase, target in _BLOCKER_TARGETS.items()
+            if phrase in blocker_text
+        ),
+        None,
+    ) or next(
+        (
+            tid
+            for tid, label in TASK_LABELS.items()
+            if label
+            and (
+                label in blocker_text
+                or label.split("（", 1)[0].strip() in blocker_text
+            )
+        ),
+        blocked_task,
+    )
+    label = TASK_LABELS.get(target_task, target_task)
+    path = (f"1. {label}",) if label else ()
+    prompt = "请点击：" + " ＞ ".join(path)
+    return TaskGuidance(blocked_task, target_task, path, prompt)
+
+
 TASK_DESCRIPTIONS: Dict[str, str] = {
     "import_img": "影像、田块、识别结果、路径与导出状态都会清除。",
     "draw_field": "田块边界及其后的 作物识别、掩膜、起终点、路径、演示、导出都会清除；底图保留。",

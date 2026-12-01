@@ -23,6 +23,50 @@ def _window():
     return window
 
 
+def test_task_guidance_builds_numbered_click_path_to_first_missing_step():
+    """阻塞提示必须给出可点击的逐步路径，而不是只说一个原因。"""
+    from pyside6_app.task_state import build_task_guidance
+
+    guidance = build_task_guidance("export", "先完成掩膜优化")
+
+    assert guidance.blocked_task == "export"
+    assert guidance.target_task == "process"
+    assert guidance.path == ("1. 掩膜优化",)
+    assert guidance.prompt == "请点击：1. 掩膜优化"
+
+
+def test_task_guidance_keeps_intermediate_steps_in_order():
+    """跨多步时提示按任务顺序列出，用户知道从哪里点到哪里。"""
+    from pyside6_app.task_state import build_task_guidance
+
+    guidance = build_task_guidance("export", "先选择作业线")
+
+    assert guidance.target_task == "centerline_select"
+    assert guidance.path == ("1. 选择作业线",)
+    assert guidance.prompt == "请点击：1. 选择作业线"
+
+
+def test_task_panel_persistent_guidance_jumps_to_blocking_card():
+    """底部引导必须能把用户直接带到阻塞步骤所在的卡片。"""
+    from pyside6_app.panels import TaskPanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = TaskPanel()
+    panel.show()
+    app.processEvents()
+
+    panel.show_task_guidance("export", "先完成掩膜优化")
+    assert panel._guidance_bar.isVisible()
+    assert panel._guidance_label.text() == "请点击：1. 掩膜优化"
+
+    panel._guidance_jump_btn.click()
+    app.processEvents()
+    assert panel._guidance_target == "process"
+    assert panel._manual_step == 3
+    assert panel._step_cards[3]._expanded is True
+    panel.close()
+
+
 def test_snapshot_save_uses_next_number_in_selected_folder(monkeypatch, tmp_path):
     # DECISION-070 后快照走原图分辨率后台导出（_export_full_resolution_snapshot），
     # 不再控件截图；本契约只钉住「选文件夹、不覆盖文件、自动递增编号、记住目录」，
