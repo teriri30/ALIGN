@@ -6,10 +6,10 @@
     set MASK_CACHE=outputs/smoke_xg/mask_cache.npz
 
 核查项：
-1. 星光模式 plan_path 在真实作业线上能产出路径（直角转弯不炸）
-2. 全部相邻航点间距 > 1 m（用户口径：宽行不可能 <1 m，套圈无此场景）
-3. 转弯段为「延长→横移→进入」四点段，两个转向角 ≈ 90°
-4. 延长点不越田块边界 / 不进禁行区（全图矩形边界下越界属预期 fail-closed）
+1. 星光模式 plan_path 在真实作业线上能产出路径
+2. 导出后的相邻航点间距 > 1 m
+3. 转弯段为「延长→横移→进入」，两侧只延长配置值（默认 1.1 m）
+4. 协议错误仍报告，田界越界可单独提示
 5. JSON V1.0 导出 + 回读一致
 6. 华南农大 TXT 坐标 10 位小数、回读通过
 7. 套圈模式（对照）正常
@@ -133,10 +133,11 @@ state.safe_update(entry_point=(float(entry[0]), float(entry[1])),
                   entry_point_locked=True, harvester_params_confirmed=True)
 
 mpp = geo.meters_per_pixel(disp_w / 2, disp_h / 2)
-print(f"[INFO] mpp={mpp:.5f} m/px，延长 2m = {2/mpp:.1f} px")
+extension_default = cfg.HEADLAND_TURN_EXTENSION_M
+print(f"[INFO] mpp={mpp:.5f} m/px，延长 {extension_default:g}m = {extension_default/mpp:.1f} px")
 
 
-def run_plan(turn_strategy, extension_m=2.0):
+def run_plan(turn_strategy, extension_m=extension_default):
     state.turn_strategy = turn_strategy
     pcfg = cfg.section("path_planning").copy()
     pcfg["selected_centerline_ids"] = list(state.selected_centerline_ids)
@@ -195,38 +196,14 @@ works = [s for s, k in zip(segs, kinds) if k == "work"]
 check("星光转弯段均为四点段", bool(turns) and all(len(s) == 4 for s in turns),
       f"{len(turns)} 个转弯段，{[len(s) for s in turns][:6]}…")
 
-# 直角验证（像素系）
-def angle_deg(a, b, c):
-    v1 = (a[0] - b[0], a[1] - b[1])
-    v2 = (c[0] - b[0], c[1] - b[1])
-    dot = v1[0] * v2[0] + v1[1] * v2[1]
-    nn = math.hypot(*v1) * math.hypot(*v2)
-    return math.degrees(math.acos(max(-1.0, min(1.0, dot / nn)))) if nn else None
-
-angles = []
 ext_lens = []
-lat_lens = []
 for s in turns:
     if len(s) == 4:
-        angles.append(angle_deg(s[0], s[1], s[2]))
-        angles.append(angle_deg(s[1], s[2], s[3]))
-        ext_lens.append(math.dist(s[0], s[1]) * mpp)
-        ext_lens.append(math.dist(s[2], s[3]) * mpp)
-        lat_lens.append(math.dist(s[1], s[2]) * mpp)
-if angles:
-    bad = [a for a in angles if a is None or abs(a - 90.0) > 5.0]
-    check("转向角≈90°(±5°)", not bad,
-          f"{len(angles)} 角，最差偏差 {max(abs(a-90) for a in angles if a is not None):.2f}°")
-    # 子午线对齐设计：滞后侧延长 = base + 轴向错位，允许大于 base；只校验短侧 ≥ base。
-    short_side = ext_lens[::2]  # E→P1 与 P2→S 交替，逐对取 min 更直观
-    pair_min = [min(ext_lens[i], ext_lens[i + 1]) for i in range(0, len(ext_lens) - 1, 2)]
-    bad_ext = [e for e in pair_min if e < 2.0 - 0.05]
-    check("延长段短侧≥2m（滞后侧=2m+轴向错位）", not bad_ext,
-          f"{len(ext_lens)} 段，min={min(ext_lens):.2f} max={max(ext_lens):.2f}")
-    print(f"[INFO] 横移段(=行间距) min={min(lat_lens):.2f}m max={max(lat_lens):.2f}m "
-          f"median={sorted(lat_lens)[len(lat_lens)//2]:.2f}m")
-else:
-    check("直角验证", False, "无四点转弯段")
+        ext_lens.append(geo.pixel_distance_m(s[0], s[1]))
+        ext_lens.append(geo.pixel_distance_m(s[2], s[3]))
+check("两侧均只短延伸配置值", bool(ext_lens) and all(
+    abs(length - extension_default) <= 0.05 for length in ext_lens
+), f"{len(ext_lens)} 段，范围 {min(ext_lens, default=0):.2f}–{max(ext_lens, default=0):.2f} m")
 
 # 航点间距 > 1m（用户口径验证，用导出点列）
 from xingguang_export import prepare_xingguang_route

@@ -103,6 +103,23 @@ def test_store_path_result_and_route_editor_share_the_same_control_polyline():
     assert stored_status == [1] * 99 + [0]
 
 
+def test_finishing_without_route_edits_keeps_automatic_route_provenance():
+    """DECISION-019: visiting the editor alone does not change route provenance."""
+    window = _window()
+    window._store_path_result({
+        "full_path": [[(10.0, 20.0), (100.0, 20.0)]],
+        "segment_types": ["work"],
+        "requested_strategy": "xingguang_waypoints",
+        "validation": {"valid": True},
+        "is_valid": True,
+    })
+    before = window._path_result_from_state()
+    window._on_route_edit_requested()
+    window._on_route_edit_requested()
+    assert window._path_result_from_state() == before
+    window.close()
+
+
 def test_route_control_polyline_keeps_work_line_polylines():
     window = _window()
     curved_work = [
@@ -819,7 +836,7 @@ def test_empty_route_enters_two_click_work_line_creation_mode():
     window.close()
 
 
-def test_hand_draw_route_without_recognition_can_validate_and_export(tmp_path, monkeypatch):
+def test_hand_draw_route_without_recognition_exports_after_finishing_edit(tmp_path, monkeypatch):
     from PySide6.QtCore import QPointF
     from PySide6.QtTest import QTest
 
@@ -888,18 +905,19 @@ def test_hand_draw_route_without_recognition_can_validate_and_export(tmp_path, m
     assert window.image_view.viewer.cursor().shape() == Qt.ArrowCursor
 
     window.state.forbidden_regions = [[(90, 40), (110, 40), (110, 60), (90, 60)]]
-    panel.route_validate_btn.click()
+    panel.route_edit_btn.click()
     assert window.state.path_validation["valid"] is False
     assert any("禁行区" in issue for issue in window.state.path_validation["issues"])
+    with pytest.raises(ValueError, match="硬错误|禁行区"):
+        window._prepare_xingguang_export()
+    panel.route_edit_btn.click()
     window.state.forbidden_regions = []
-    panel.route_validate_btn.click()
+    panel.route_edit_btn.click()
     validation = window.state.path_validation.copy()
     assert validation["valid"] is True
     assert validation["crop_mask_geometric_coverage_pct"] is None
     assert validation["rolling_canopy_pct"] is None
-    panel.route_edit_btn.click()
     assert not window._route_edit_active
-    assert window.state.path_validation == validation
 
     result, points, _, geometry = window._prepare_xingguang_export()
     assert len(points) == 6

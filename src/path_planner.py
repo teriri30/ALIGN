@@ -9365,12 +9365,12 @@ def _connect_work_regions_independently_legacy(
     return combined_path, combined_types, assessment, ordered_regions
 
 
-def _connect_xingguang_work_lines(work_lines, state, main_angle, *, extension_m=2.0, mpp=0.0):
+def _connect_xingguang_work_lines(work_lines, state, main_angle, *, extension_m=1.1, mpp=0.0):
     """DECISION-075/076: preserve the work geometry; right-angle headland turns.
 
     转弯线端点化：相邻作业线之间用「延长 → 横移 → 进入」三段直角航点连接，
-    两个转向点都落在田头延长线上（作物区外），避免在中心线端点原地转向碾压
-    对向稻株。extension_m 为 0 或影像尺度未知时退化为端点直连（旧行为）。
+    两个转向点都落在田头短延长线上，避免在中心线端点原地转向碾压对向稻株。
+    extension_m 为 0 或影像尺度未知时退化为端点直连。
     """
     entry = getattr(state, "entry_point", None)
     if entry is not None:
@@ -9418,25 +9418,18 @@ def _connect_xingguang_work_lines(work_lines, state, main_angle, *, extension_m=
                 u_next_out = _line_outward_direction(points, "start", mpp) \
                     or _unit(points[1], start_next)
                 if u_prev is not None and u_next_out is not None:
-                    # 两侧线头方向可能不一致（弯曲线端钩转）。两段延长若各走
-                    # 各的方向，横移段无法同时与两边垂直；统一取平均田头轴向，
-                    # 滞后一侧按轴向错位多延长 t，转弯子午线对齐后两端精确 90°。
+                    # DECISION-076: 两侧沿平均田头轴等长延伸。端点错位时
+                    # 允许横移段斜接，避免为凑直角而把某侧伸入田头过深。
                     ux, uy = u_prev[0] + u_next_out[0], u_prev[1] + u_next_out[1]
                     un = math.hypot(ux, uy)
                     u_axis = (ux / un, uy / un) if un > 1e-9 else u_prev
-                    axial_offset = (
-                        (start_next[0] - end_prev[0]) * u_axis[0]
-                        + (start_next[1] - end_prev[1]) * u_axis[1]
-                    )
-                    ext_prev = extension_px + max(0.0, axial_offset)
-                    ext_next = extension_px + max(0.0, -axial_offset)
                     p1 = (
-                        end_prev[0] + u_axis[0] * ext_prev,
-                        end_prev[1] + u_axis[1] * ext_prev,
+                        end_prev[0] + u_axis[0] * extension_px,
+                        end_prev[1] + u_axis[1] * extension_px,
                     )
                     p2 = (
-                        start_next[0] + u_axis[0] * ext_next,
-                        start_next[1] + u_axis[1] * ext_next,
+                        start_next[0] + u_axis[0] * extension_px,
+                        start_next[1] + u_axis[1] * extension_px,
                     )
                     connector = [end_prev, p1, p2, start_next]
             segments.append(connector or [end_prev, start_next])
@@ -9508,9 +9501,9 @@ def _connect_work_regions(
         # the next full-length line.
         global_config["_contour_allow_terminal_short_line"] = True
     if turn_strategy == XINGGUANG_WAYPOINT_MODE:
-        raw_extension = (global_config or {}).get("headland_turn_extension_m", 2.0)
+        raw_extension = (global_config or {}).get("headland_turn_extension_m", 1.1)
         # 显式给 0 必须退化为端点直连，不能被 `or` 吞掉。
-        extension_m = float(2.0 if raw_extension is None else raw_extension)
+        extension_m = float(1.1 if raw_extension is None else raw_extension)
         try:
             mpp = meters_per_pixel(processed_mask, geo, state)
         except (ValueError, TypeError):

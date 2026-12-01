@@ -41,7 +41,7 @@ def test_strategy_and_machine_mapping_follow_protocol():
     presets = resolve_machine_presets({
         "custom_1": {"label": "星光二号", "protocol": "xingguang_json"},
     })
-    # 不锁定协议的预设默认套圈转弯；星光协议锁定逐点直行。
+    # 星光协议默认逐点直行，但允许在界面切换到套圈转弯。
     assert strategy_for_machine(SCAU_MACHINE, presets) == "contour"
     assert strategy_for_machine("custom_1", presets) == XINGGUANG_WAYPOINT_MODE
     # 策略反查：自定义星光预设排在内置星光之后，仍回退到内置键。
@@ -119,8 +119,9 @@ def test_panel_combo_refills_and_locks_by_protocol():
 
     panel.set_machine_preset("custom_1", presets)
     assert panel.machine_protocol_label.text() == "JSON V1.0"
-    assert not panel.turn_combo.isEnabled()
+    assert panel.turn_combo.isEnabled()
     assert panel.turn_combo.itemData(0) == XINGGUANG_WAYPOINT_MODE
+    assert panel.turn_combo.itemData(1) == "contour"
 
     panel.set_machine_preset(SCAU_MACHINE, presets)
     assert panel.turn_combo.isEnabled()

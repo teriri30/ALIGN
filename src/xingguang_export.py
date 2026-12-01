@@ -178,9 +178,74 @@ def straight_waypoint_indices(positions):
     return indices
 
 
-def prepare_xingguang_route(segments, segment_types, *, preserve_vertices=False, waypoint_mode=False):
-    """DECISION-075: preserve joints and bends and never replace a curved turn with a chord."""
+def _thin_terminal_vertices(vertices, minimum_distance_m=1.05):
+    """Keep endpoints while meeting Xingguang's strict point spacing."""
+    if len(vertices) < 2:
+        return list(vertices)
+    kept = [vertices[0]]
+    for vertex in vertices[1:-1]:
+        _, _, distance = _GEOD.inv(
+            kept[-1]["lon"], kept[-1]["lat"], vertex["lon"], vertex["lat"]
+        )
+        if math.isfinite(distance) and distance >= minimum_distance_m:
+            kept.append(vertex)
+    last = vertices[-1]
+    while len(kept) > 1:
+        _, _, distance = _GEOD.inv(
+            kept[-1]["lon"], kept[-1]["lat"], last["lon"], last["lat"]
+        )
+        if math.isfinite(distance) and distance >= minimum_distance_m:
+            break
+        kept.pop()
+    kept.append(last)
+    return kept
+
+
+def _remove_redundant_approach_joints(points, edge_kinds):
+    """DECISION-075/076: omit a redundant joint on a sub-meter approach."""
+    def lonlat(point):
+        return point["lon"], point["lat"]
+
+    def on_chord(left, joint, right):
+        bearing, _, length = _GEOD.inv(*lonlat(left), *lonlat(right))
+        toward_joint, _, offset = _GEOD.inv(*lonlat(left), *lonlat(joint))
+        angle = math.radians(toward_joint - bearing)
+        along = offset * math.cos(angle)
+        return (
+            length > _MIN_SPACING_M and 0 < along < length
+            and abs(offset * math.sin(angle)) <= 0.005
+        )
+
+    # Scan back to front to keep preceding indices stable. Do not remove a
+    # second joint from the same replacement chord.
+    for index in reversed(range(len(edge_kinds))):
+        if edge_kinds[index] != "turn_approach":
+            continue
+        _, _, distance = _GEOD.inv(*lonlat(points[index]), *lonlat(points[index + 1]))
+        if not 0 < distance <= _MIN_SPACING_M:
+            continue
+        for joint in (index, index + 1):
+            if not 0 < joint < len(points) - 1:
+                continue
+            if edge_kinds[joint - 1] is None or edge_kinds[joint] is None:
+                continue
+            if on_chord(*points[joint - 1:joint + 2]):
+                del points[joint]
+                edge_kinds[joint - 1:joint + 1] = [None]
+                break
+
+
+def prepare_xingguang_route(
+    segments,
+    segment_types,
+    *,
+    preserve_vertices=False,
+    waypoint_mode=False,
+    allow_curved_turns=False,
+):
+    """DECISION-075: preserve meaningful joints and all manual vertices."""
     points = []
+    edge_kinds = []
     for index, (segment, kind) in enumerate(zip(segments, segment_types, strict=True), start=1):
         if len(segment) < 2:
             raise ValueError(f"星光 JSON 第 {index} 段少于两个点")
@@ -192,10 +257,15 @@ def prepare_xingguang_route(segments, segment_types, *, preserve_vertices=False,
         if not waypoint_mode:
             positions = [(point["pixel_x"], point["pixel_y"]) for point in segment]
             indices = straight_waypoint_indices(positions)
-            if kind != "work" and len(indices) > 2:
+            if kind != "work" and len(indices) > 2 and not allow_curved_turns:
                 raise ValueError(f"星光 JSON 第 {index} 段含转向曲线，请调整为直线段与折点转向")
-            if not preserve_vertices:
+            if not preserve_vertices and not (allow_curved_turns and kind != "work"):
                 vertices = [segment[item] for item in indices]
+        if allow_curved_turns and not preserve_vertices:
+            vertices = _thin_terminal_vertices(vertices)
+        edge_kinds.extend([kind] * (len(vertices) - 1))
         points.extend(vertices[1:] if points else vertices)
+    if allow_curved_turns and not preserve_vertices and not waypoint_mode:
+        _remove_redundant_approach_joints(points, edge_kinds)
     _decode_route(format_xingguang_route([(point["lon"], point["lat"]) for point in points]))
     return points

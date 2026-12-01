@@ -1250,20 +1250,20 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
 - 测试锚点：`tests/test_xingguang_export.py`。
 - 变更：点序、字段、坐标、取点或间距语义变更时，更新协议版本与对应回读测试。
 
-## DECISION-076：机具预设全自定义注册表 + 星光田头延长直角转弯（2026-11-19）
+## DECISION-076：机具预设全自定义注册表 + 星光田头短延伸转弯（2026-11-19）
 
 - **预设注册表**：`harvester_presets.py` 从两个硬编码 dict 改为注册表——`PROTOCOL_LABELS`/`PROTOCOL_STRATEGIES` 承载协议枚举（新增协议各加一项即可），`BUILTIN_PRESETS` 承载内置预设。内置 scau/xingguang 可改名不可删除；自定义预设键须 `custom_` 前缀，名称 ≤24 字符，协议限于注册表内两种（编号 TXT / JSON V1.0），后续可扩展。`MACHINE_LABELS`/`MACHINE_PROTOCOLS` 保留为兼容别名。
-- **协议→路线模式**：`PROTOCOL_STRATEGIES = {"path_txt": None（不锁定，默认套圈转弯，可换策略）, "xingguang_json": XINGGUANG_WAYPOINT_MODE（锁逐点直行）}`——落实用户「不特殊说明还是套圈转弯」。编辑当前预设改了协议时，路线模式立即跟随并失效旧路径。
+- **协议→路线模式**：自研星光农机提供「逐点直行 / 套圈转弯」，默认逐点直行。编辑当前预设改了协议时，路线模式立即跟随并失效旧路径。
 - **CRUD 界面**：任务面板机具预设行新增「管理」按钮（紧凑栏内 40px 宽，下拉框允许裁剪防横向滚动）；`MachinePresetManagerDialog` 列表+新增/编辑/删除，`MachinePresetEditDialog`（名称+协议+尺寸，继承 HarvesterParamsDialog）。Ctrl+P 与推荐流程沿用编辑当前预设。新增预设键递增 `custom_N`；删除当前预设自动切回第一个可用预设。
 - **undo**：`machine_preset` 纳入 `AppState.capture_system_snapshot` 字段，切换预设可撤销；`AppState.reset` 补默认值 `scau`。
 - **精度口径（华南农大终端实测校准）**：`$PATH` 写出坐标 8 位 → **10 位小数**（与真实终端文件 `第三行.txt/第五行.txt/第六行.txt` 逐字节一致），回读接受 8–10 位（兼容早期核验样例），11 位拒绝。回归测试内联真实样例字节（`30.6010661130,116.4518735910`）。
-- **星光直角转弯（转弯线端点化）**：`_connect_xingguang_work_lines` 相邻作业线间不再端点直连，改「延长 → 横移 → 进入」三段——从上行终点沿作业方向延长 `headland_turn_extension_m`（默认 2.0 m，配置范围 0.3–20 m）到转向点 P1，横向平移到下一条线的延长线上 P2，再沿该线方向进入起点。两个转向点都是直角、落在田头作物区外，避免在中心线端点原地转向碾压对向稻株。延长为 0 或影像尺度未知时退化为端点直连（DECISION-075 旧行为）。华南农大套圈转弯不受影响。
-- **内置案例图端到端验证暴露的两处追加修正（2026-11-19 下午）**：
-  - **转弯子午线对齐**：相邻作业线长度不一（端点轴向错位）时，等长延长会让横移段继承错位、偏离直角（真实样例最差偏 78°）。修正：两段延长统一走平均田头轴向（两侧线头方向的均值，弯曲线端钩转时仍稳定），滞后一侧按轴向错位投影 t 多延长（`ext = base + max(0, ±t)`），两端精确 90°。方向取自 `_line_outward_direction`（端点向内 1.5 m 弧长平均，与 DECISION-072 田头锚点同口径）。
+- **星光直角转弯（转弯线端点化）**：`_connect_xingguang_work_lines` 相邻作业线间不再端点直连，改「延长 → 横移 → 进入」三段，默认延长 1.1 m，配置范围 0.3–20 m；星光终端相邻航点必须严格大于 1 m，因此默认值不能低于该协议下限。JSON V1.0 同时支持逐点直行和套圈转弯，后者保留并抽稀曲线航点。编辑路线后退出编辑即视为当前几何已确认，真实几何硬错误仍阻止导出。
+- **内置案例图端到端验证后的调整**：
+  - **转弯外延上限（2026-12-01 修订）**：两段延长统一走平均田头轴向，每侧只延长配置值（默认 1.1 m）；端点轴向错位时允许横移段斜接，不再多延长滞后一侧来维持直角。方向仍取自 `_line_outward_direction`（端点向内 1.5 m 弧长平均，与 DECISION-072 同口径）。
   - **作业线折点按协议下限抽稀**：弯曲中心线保留的折点间隔常只有零点几米，星光终端「相邻航点严格 >1 m」会把整条路线拒掉。规划侧在保留折点后按 1.05 m 下限贪心抽稀（保端点，终端方向回退丢弃过近中间点），无尺度信息时不抽、维持导出门禁 fail-closed。`test_xingguang_plans_from_confirmed_catalog_without_regenerating` 断言相应从「全折点保留」更新为「端点不动 + 全间距 >1 m」。
   - **建议起点外延 1.0 m → 1.5 m**：星光导出在路线首部包含「起点 → 首个作业点」段，建议起点恰在 1.0 m 时必触发 >1 m 门禁；1.5 m 留有余量，套圈模式不受影响的（建议值本身用户可拖动）。
-- **1 m 点距门禁不设例外（用户口径 2026-11-19）**：作业线只生成在宽行作业带上（窄行仅为识别与分类证据，永不成为作业线），宽行间隔农艺上不可能小于 1 m；套圈模式的转弯连接段同样不会出现 <1 m。故「相邻航点间距严格大于 1 米」对作业段与直角转弯横移段均保持 fail-closed，不放宽。华南农大 TXT 无此约束。
-- **测试锚点**：`tests/test_machine_presets.py`（13 项：注册表解析/配置校验/面板锁定/管理器内置保护/键递增）、`tests/test_xingguang_export.py::test_xingguang_headland_turns_are_right_angled_extensions`（精确 90°、延长段 40px=2m/0.05mpp、退化）、`test_xingguang_turns_align_meridian_when_line_ends_are_axially_offset`（轴向错位 60px 时滞后侧延长 40+60px、双直角）、`test_xingguang_thins_dense_bend_vertices_above_terminal_min_spacing`（0.5 m 折点抽稀到 ≥1.05 m）、`tests/test_research_integrity.py::test_machine_txt_accepts_verified_terminal_sample_precision`。全量见当日提交说明。
+- **星光航点间距**：逐点直行和套圈导出的最终相邻航点均须严格大于 1 m。星光套圈规划取消可选的作业线端点额外延伸（当前配置为 0.5 m）。自动套圈曲线按段抽稀。若接近段航点间距不大于 1 m，允许省略位于替代线段内且横向偏差不超过 5 mm 的冗余接头，此为 DECISION-075 段端点保留规则的例外。整条路线首末点与人工控制点保留，最终线段仍须检查田界和禁行区。间距不符时报告位置并停止导出。华南农大 TXT 无此约束。回归见 `test_xingguang_contour_merges_short_straight_approach_joints`。
+- **测试锚点**：`tests/test_machine_presets.py`（注册表、配置校验和预设界面），`tests/test_xingguang_export.py::test_xingguang_headland_turns_are_right_angled_extensions`（端点对齐时为直角），`test_xingguang_turn_extension_stays_short_when_line_ends_are_offset`（端点错位时两侧仍各延伸 1.1 m），`test_xingguang_thins_dense_bend_vertices_above_terminal_min_spacing`（密集折点抽稀），`test_xingguang_contour_plan_exports_sampled_turns`（套圈导出与清单回读），`tests/test_research_integrity.py::test_machine_txt_accepts_verified_terminal_sample_precision`（TXT 坐标精度）。
 
 ## DECISION-077：田界越界从导出硬拦截降级为提醒（2026-11-30）
 

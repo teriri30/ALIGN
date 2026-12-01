@@ -1555,7 +1555,7 @@ class TaskPanel(QWidget):
         return self.machine_combo.currentData()
 
     def set_machine_preset(self, key, presets=None):
-        """DECISION-016/075/076: 按预设协议锁定路线模式（套圈优先、星光锁逐点直行）。"""
+        """DECISION-016/075/076: 按预设协议提供可用路线模式。"""
         from harvester_presets import (
             PROTOCOL_LABELS, preset_protocol, resolve_machine_presets,
         )
@@ -1569,17 +1569,18 @@ class TaskPanel(QWidget):
             PROTOCOL_LABELS[preset_protocol(key, presets)]
         )
         waypoint_mode = preset_protocol(key, presets) == "xingguang_json"
-        if self.turn_combo.count() and self.turn_combo.isEnabledTo(self) == (not waypoint_mode):
-            return
         self.turn_combo.clear()
-        choices = [("逐点直行", XINGGUANG_WAYPOINT_MODE)] if waypoint_mode else [
+        choices = [
+            ("逐点直行", XINGGUANG_WAYPOINT_MODE),
+            ("套圈转弯", "contour"),
+        ] if waypoint_mode else [
             ("套圈收割", "contour"), ("自动推荐", "auto"), ("弓形调头", "bow"),
             ("半圆调头", "semicircle"), ("梨形调头", "pear"),
             ("鱼尾折返", "fishtail"), ("紧凑 Alpha", "alpha"),
         ]
         for label, strategy in choices:
             self.turn_combo.addItem(label, strategy)
-        self.turn_combo.setEnabled(not waypoint_mode)
+        self.turn_combo.setEnabled(True)
 
     def set_turn_strategy(self, key):
         if not hasattr(self, 'turn_combo'):
@@ -2365,8 +2366,8 @@ class RouteInfoPanel(QWidget):
             f"作业段 {work_count} / 转弯段 {turn_count} / 总长 {total_length:.1f} m"
         )
         self._summary.setToolTip("人工控制路线；卡片和画布共享同一几何与顺序")
-        self._safety.setText("路径状态：手动编辑后需重新验证")
-        self._safety.setToolTip("右击任一路径卡片，选择“验证当前人工路线”重新计算指标")
+        self._safety.setText("路径状态：人工路线编辑中")
+        self._safety.setToolTip("完成编辑并退出后，当前路线即作为本次确认路线")
 
     def set_edit_selection(self, selected_type, selected_index):
         try:
@@ -2407,8 +2408,8 @@ class RouteInfoPanel(QWidget):
         if work_len > 0: parts.append(f"作业 {work_len:.1f}m")
         if turn_len > 0: parts.append(f"转弯 {turn_len:.1f}m")
         self._summary.setText(" / ".join(parts))
-        self._safety.setText("路径状态：手动编辑后需重新验证")
-        self._safety.setToolTip("手动编辑后必须重新规划并完成全部验证")
+        self._safety.setText("路径状态：人工路线已编辑")
+        self._safety.setToolTip("退出路线编辑即确认当前几何；坐标、连续性及禁行区硬错误仍会检查")
     def update_service_points(self, entry_point=None, exit_point=None, unload_points=None):
         self._set_editable(False)
         self._clear_list(); items=[]

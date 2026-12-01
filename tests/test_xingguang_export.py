@@ -62,9 +62,8 @@ def test_xingguang_headland_turns_are_right_angled_extensions():
     assert segments[1] == [(100.0, 0.0), (100.0, 10.0)]
 
 
-def test_xingguang_turns_align_meridian_when_line_ends_are_axially_offset():
-    """DECISION-076: 相邻线长度不一（端点轴向错位）时，滞后一侧多延长 t，
-    横移段仍与两侧延长线精确垂直（真实中心线回归，原等长延长会偏出 48°）。"""
+def test_xingguang_turn_extension_stays_short_when_line_ends_are_offset():
+    """端点错位时不再靠大幅延长补偿，两侧都受短延伸上限约束。"""
     from types import SimpleNamespace
     from path_planner import _connect_xingguang_work_lines
 
@@ -72,7 +71,7 @@ def test_xingguang_turns_align_meridian_when_line_ends_are_axially_offset():
     # 第二条线短 60px：snake 排序后两端在同一侧，但轴向错位 60px。
     lines = [[(0.0, 0.0), (200.0, 0.0)], [(0.0, 10.0), (140.0, 10.0)]]
     segments, kinds, _info = _connect_xingguang_work_lines(
-        lines, state, 0.0, extension_m=2.0, mpp=0.05,
+        lines, state, 0.0, mpp=0.05,
     )
     assert kinds == ["work", "turn_approach", "work"]
     turn = segments[1]
@@ -80,19 +79,10 @@ def test_xingguang_turns_align_meridian_when_line_ends_are_axially_offset():
     end_prev, p1, p2, start_next = turn
     assert end_prev == (200.0, 0.0)
     assert start_next == (140.0, 10.0)
-    # 滞后侧（下一条线，轴向落后 60px）延长 = 40 + 60 = 100px；先行侧 40px。
-    assert math.dist(end_prev, p1) == pytest.approx(40.0)
-    assert math.dist(p2, start_next) == pytest.approx(100.0)
-
-    def _angle_deg(a, b, c):
-        v1 = (a[0] - b[0], a[1] - b[1])
-        v2 = (c[0] - b[0], c[1] - b[1])
-        dot = v1[0] * v2[0] + v1[1] * v2[1]
-        norm = math.hypot(*v1) * math.hypot(*v2)
-        return math.degrees(math.acos(max(-1.0, min(1.0, dot / norm))))
-
-    assert _angle_deg(end_prev, p1, p2) == pytest.approx(90.0, abs=1e-6)
-    assert _angle_deg(p1, p2, start_next) == pytest.approx(90.0, abs=1e-6)
+    assert math.dist(end_prev, p1) * 0.05 == pytest.approx(1.1)
+    assert math.dist(p2, start_next) * 0.05 == pytest.approx(1.1)
+    assert turn[0] == end_prev and turn[-1] == start_next
+    assert all(a != b for a, b in zip(turn, turn[1:]))
 
 
 def test_xingguang_thins_dense_bend_vertices_above_terminal_min_spacing():
@@ -152,11 +142,79 @@ def test_xingguang_mode_is_selected_before_planning_and_invalidates_old_path(mon
     config = window._desktop_path_planning_runtime_config()
     assert config["turn_strategy"] == "xingguang_waypoints"
     assert config["include_route_finish_extension"] is False
-    assert not window.task_panel.turn_combo.isEnabled()
+    assert window.task_panel.turn_combo.isEnabled()
+    assert window.task_panel.turn_combo.count() == 2
+    assert window.task_panel.turn_combo.itemData(1) == "contour"
     assert window.task_panel.machine_protocol_label.text() == "JSON V1.0"
+    window.task_panel.turn_combo.activated.emit(1)
+    assert window.state.turn_strategy == "contour"
+    assert window._desktop_path_planning_runtime_config()["include_route_finish_extension"] is False
+    window._on_undo()
+    assert window.state.turn_strategy == "xingguang_waypoints"
     window._on_undo()
     assert window.task_panel.machine_combo.currentData() == "scau"
     assert window.task_panel.machine_protocol_label.text() == "编号 TXT"
+    assert "work_line_endpoint_extension_m" not in window._desktop_path_planning_runtime_config()
+    window.close()
+
+
+def test_xingguang_contour_plan_exports_sampled_turns(tmp_path, monkeypatch):
+    """DECISION-075/076: actual contour turns reach a single JSON output."""
+    import numpy as np
+    from geo import GeoUtils
+    from integrity_check import verify_manifest
+    from path_planner import _connect_work_regions, global_path_to_geo
+    from provenance import file_sha256, make_stage_record
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+    from pyside6_app.main_window import MainWindow
+    from xingguang_export import read_xingguang_route
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    window._on_machine_preset_changed("xingguang")
+    window.task_panel.turn_combo.activated.emit(1)
+    config = window._desktop_path_planning_runtime_config()
+    assert config["turn_strategy"] == "contour"
+    assert config["work_line_endpoint_extension_m"] == 0.0
+    geo = GeoUtils()
+    geo.set_affine(from_origin(440000, 3380000, 0.1, 0.1),
+                   Transformer.from_crs(32650, 4326, always_xy=True), source_crs=32650)
+    mask = np.zeros((300, 300), dtype=np.uint8)
+    window.state.field_boundary = [(0, 0), (299, 0), (299, 299), (0, 299)]
+    path, kinds, assessment, _ = _connect_work_regions(
+        [{"work_lines": [[(60.0, y), (240.0, y)] for y in (60.0, 100.0, 140.0, 180.0, 220.0)]}],
+        geo=geo, state=window.state, min_turn_radius_m=0.9, turn_strategy=config["turn_strategy"],
+        config=config, global_main_angle=0.0, processed_mask=mask,
+    )
+    assert kinds.count("work") == 5
+    assert kinds[-1] == "work"
+    assert all(len(segment) > 2 for segment, kind in zip(path, kinds) if kind == "turn")
+    result = {"full_path": path, "segment_types": kinds, "requested_strategy": "contour",
+              "turn_assessment": assessment, "validation": {"valid": True}}
+    geo_points = global_path_to_geo(path, geo, kinds)
+    monkeypatch.setattr(window, "_geo_export_payload", lambda *, formal: (result, geo_points))
+    source = tmp_path / "source.tif"
+    source.write_bytes(b"manifest fixture")
+    window._tif_path = str(source)
+    window.state.source_sha256 = file_sha256(source)
+    for stage in ("inference", "mask", "path"):
+        setattr(window.state, f"{stage}_provenance", make_stage_record(stage, "test", {}, []))
+    result, points, _, geometry = window._prepare_xingguang_export()
+    assert len(points) > sum(len(segment) for segment, kind in zip(path, kinds) if kind == "work")
+    assert len(points) < len(geo_points)
+    monkeypatch.setenv("ALIGN_USER_DATA_DIR", str(tmp_path / "app-data"))
+    output = tmp_path / "output"
+    output.mkdir()
+    route = output / "contour.json"
+    manifest = Path(window._write_xingguang_export(route, result, points, geometry))
+    assert list(output.iterdir()) == [route]
+    assert len(read_xingguang_route(route)) == len(points)
+    assert verify_manifest(manifest) == []
+    audit = json.loads(manifest.read_text(encoding="utf-8"))["output"]
+    assert audit["path_protocol"]["route_geometry"] == "sampled_contour_polyline"
+    assert audit["preview_only"] is True and audit["machine_executable"] is False
+    window._tif_path = None
     window.close()
 
 
@@ -372,7 +430,7 @@ def test_xingguang_plan_checks_final_points_and_uses_same_vertices_for_export(mo
     assert pixels[2][0] > 750 and pixels[2][1] == 350
     assert pixels[3][0] == pixels[2][0] and pixels[3][1] == 550
     extension_px = pixels[2][0] - 750
-    assert extension_px == pytest.approx(2.0 / geo.meters_per_pixel(750, 350), rel=0.05)
+    assert extension_px == pytest.approx(1.1 / geo.meters_per_pixel(750, 350), rel=0.05)
     # 禁行区挡在延长线的横移段上（右转角在 x=750+extension_px 处）。
     turn_x = pixels[2][0]
     state.forbidden_regions = [
@@ -577,7 +635,9 @@ def test_xingguang_dialog_reports_over_limit_before_asking_for_filename(monkeypa
     window = MainWindow()
     pixels = [(index, index % 2) for index in range(1001)]
     points = [_point(117 + index * 0.00002, 36.0, *pixel) for index, pixel in enumerate(pixels)]
-    path_result = {"full_path": [pixels], "segment_types": ["work"]}
+    window.state.turn_strategy = "xingguang_waypoints"
+    path_result = {"full_path": [pixels], "segment_types": ["work"],
+                   "requested_strategy": "xingguang_waypoints"}
     failures = []
 
     def fail_file_dialog(*args, **kwargs):
@@ -615,8 +675,8 @@ def test_xingguang_readback_rejects_invalid_protocol(tmp_path, content):
         read_xingguang_route(destination)
 
 
-def test_xingguang_preserves_segment_ends_and_rejects_curved_turn():
-    """DECISION-075: straight resampling preserves endpoints and never hides turn geometry."""
+def test_xingguang_preserves_segment_ends_and_allows_selected_contour_turn():
+    """Curved connector geometry is retained only for the selected contour mode."""
     from xingguang_export import prepare_xingguang_route
 
     start = _point(117.0, 36.0, 0, 0)
@@ -630,8 +690,46 @@ def test_xingguang_preserves_segment_ends_and_rejects_curved_turn():
     ]
     with pytest.raises(ValueError, match="第 2 段.*曲线"):
         prepare_xingguang_route([[start, junction], [junction, curve, end]], ["work", "turn"])
+    assert prepare_xingguang_route(
+        [[start, junction], [junction, curve, end]],
+        ["work", "turn"],
+        allow_curved_turns=True,
+    ) == [start, junction, curve, end]
+    close_to_junction = _point(117.000101, 36.000001, 101, 1)
+    with pytest.raises(ValueError, match="1 米"):
+        prepare_xingguang_route(
+            [[start, junction], [junction, close_to_junction, curve, end]],
+            ["work", "turn"], allow_curved_turns=True, preserve_vertices=True,
+        )
     with pytest.raises(ValueError, match="第 2 段.*不连续"):
         prepare_xingguang_route([[start, sample], [junction, end]], ["work", "turn"])
+
+
+@pytest.mark.parametrize("offset_m, preserve, can_merge", [
+    (0.0016, False, True), (0.1, False, False), (0.0, True, False),
+])
+def test_xingguang_contour_merges_short_straight_approach_joints(offset_m, preserve, can_merge):
+    """DECISION-075/076: merge automatic redundant joints, not corners or manual vertices."""
+    from xingguang_export import _GEOD, prepare_xingguang_route
+
+    def point(x, y):
+        lon, lat, _ = _GEOD.fwd(117.0, 36.0, 90, x)
+        lon, lat, _ = _GEOD.fwd(lon, lat, 0, y)
+        return _point(lon, lat, x, y)
+
+    start, join, anchor, end = [point(x, y) for x, y in
+                                [(0, 0), (3, offset_m), (3.23, 0), (3.23, 4)]]
+    segments = [[start, join], [join, anchor], [anchor, end]]
+    kinds = ["work", "turn_approach", "turn"]
+    if can_merge:
+        assert prepare_xingguang_route(segments, kinds, allow_curved_turns=True) == [start, anchor, end]
+        assert prepare_xingguang_route(
+            [[join, anchor], [anchor, point(8, 0)]], ["turn_approach", "work"],
+            allow_curved_turns=True,
+        ) == [join, point(8, 0)]
+    else:
+        with pytest.raises(ValueError, match="1 米"):
+            prepare_xingguang_route(segments, kinds, allow_curved_turns=True, preserve_vertices=preserve)
 
 
 def test_route_export_dialog_switches_equipment_and_complete_examples():
@@ -686,9 +784,11 @@ def test_xingguang_exports_current_route_and_verifies_payload(tmp_path, monkeypa
     window = MainWindow()
     window.state.field_boundary = [(0, 0), (100, 0), (100, 100), (0, 100)]
     export_warnings = ["履带离开语义支撑区 51.4% > 5.0%"]
+    window.state.turn_strategy = "xingguang_waypoints"
     path_result = {"full_path": [[(10, 10), (50, 10)], [(50, 10), (50, 50)]],
                    "segment_types": ["work", "turn"], "validation": {"valid": True},
-                   "export_boundary_warnings": export_warnings}
+                   "export_boundary_warnings": export_warnings,
+                   "requested_strategy": "xingguang_waypoints"}
     start = _point(*SAMPLE[0], 10, 10)
     junction = _point(*SAMPLE[1], 50, 10)
     end = _point(*SAMPLE[2], 50, 50)

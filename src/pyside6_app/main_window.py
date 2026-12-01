@@ -358,11 +358,17 @@ class MainWindow(QMainWindow):
         turn_strategy = str(
             getattr(self.state, "turn_strategy", "auto") or "auto"
         )
+        xingguang_protocol = preset_protocol(
+            self.state.machine_preset, self._machine_presets()
+        ) == "xingguang_json"
         runtime = {
             "min_turn_radius_m": float(params["turn_radius_m"]),
             "turn_strategy": turn_strategy,
             "service_point_mode": "reference_only",
-            "include_route_finish_extension": turn_strategy != XINGGUANG_WAYPOINT_MODE,
+            "include_route_finish_extension": (
+                turn_strategy != XINGGUANG_WAYPOINT_MODE
+                and not xingguang_protocol
+            ),
             "headland_turn_extension_m": float(self.cfg.HEADLAND_TURN_EXTENSION_M),
             "forbidden_mask_confirmed": bool(
                 getattr(self.state, "forbidden_regions_confirmed", False)
@@ -396,6 +402,10 @@ class MainWindow(QMainWindow):
         except Exception:
             if turn_strategy.strip().lower() in {"contour", "spiral"}:
                 runtime["route_order"] = "contour"
+        if xingguang_protocol and runtime.get("route_order") == "contour":
+            # DECISION-075/076: the optional half-meter extension creates
+            # separate approach endpoints closer than the JSON protocol allows.
+            runtime["work_line_endpoint_extension_m"] = 0.0
         return runtime
 
     @staticmethod
@@ -4153,8 +4163,6 @@ class MainWindow(QMainWindow):
     def _on_turn_strategy_changed(self, strategy_key):
         """DECISION-007: a new turn strategy invalidates the planned route."""
         previous = getattr(self.state, "turn_strategy", None)
-        if previous == XINGGUANG_WAYPOINT_MODE or strategy_key == XINGGUANG_WAYPOINT_MODE:
-            return
         if getattr(self.state, "plan_running", False):
             self.task_panel.set_turn_strategy(previous)
             self.log_panel.warn("请等当前规划完成后切换机具与路线模式")
@@ -4174,6 +4182,7 @@ class MainWindow(QMainWindow):
             "fishtail": "鱼尾折返",
             "alpha": "紧凑 Alpha",
             "contour": "套圈收割",
+            XINGGUANG_WAYPOINT_MODE: "逐点直行",
         }
         self.task_panel.set_turn_strategy(strategy_key)
         self.top_toolbar.set_current_strategy(strategy_key)
@@ -4187,11 +4196,15 @@ class MainWindow(QMainWindow):
         self.state._persist_history_restore("turn_strategy")
 
     def _on_turn_strategy_btn(self):
-        if self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE:
-            self.log_panel.info("自研星光农机使用逐点直行，可在路径规划中切换机具预设")
-            return
-        strategies = ["自动", "弓形", "半圆", "梨形", "鱼尾", "Alpha", "套圈收割"]
-        keys = ["auto", "bow", "semicircle", "pear", "fishtail", "alpha", "contour"]
+        if preset_protocol(
+            getattr(self.state, "machine_preset", SCAU_MACHINE),
+            self._machine_presets(),
+        ) == "xingguang_json":
+            strategies = ["逐点直行", "套圈转弯"]
+            keys = [XINGGUANG_WAYPOINT_MODE, "contour"]
+        else:
+            strategies = ["自动", "弓形", "半圆", "梨形", "鱼尾", "Alpha", "套圈收割"]
+            keys = ["auto", "bow", "semicircle", "pear", "fishtail", "alpha", "contour"]
         cur_key = getattr(self.state, 'turn_strategy', 'auto')
         cur_idx = keys.index(cur_key) if cur_key in keys else 0
         item, ok = QInputDialog.getItem(self, "路线模式", "请选择路线模式", strategies, cur_idx, False)
@@ -11341,14 +11354,12 @@ class MainWindow(QMainWindow):
         path_result, geo_points = self._geo_export_payload(formal=False)
         validation = path_result.get("validation") or {}
         waypoint_mode = self.state.turn_strategy == XINGGUANG_WAYPOINT_MODE
-        if waypoint_mode and not path_result.get("manual_route_edited") and (
-            path_result.get("requested_strategy") != XINGGUANG_WAYPOINT_MODE
+        if not path_result.get("manual_route_edited") and (
+            path_result.get("requested_strategy") != self.state.turn_strategy
         ):
-            raise ValueError("当前路线未按星光模式生成，请重新规划")
-        if path_result.get("manual_route_edited") and (
-            validation.get("manual_route_validated") is not True or validation.get("valid") is not True
-        ):
-            raise ValueError("请先在路线编辑器中验证人工路线并处理硬错误")
+            raise ValueError("当前路线未按所选星光转弯方式生成，请重新规划")
+        if path_result.get("manual_route_edited") and validation.get("valid") is not True:
+            raise ValueError("人工编辑路线存在硬错误，请处理后再导出")
         service_points = (path_result.get("turn_assessment") or {}).get("service_points") or {}
         finish_route = service_points.get("exit_route") or {}
         segment_types = path_result["segment_types"]
@@ -11357,7 +11368,7 @@ class MainWindow(QMainWindow):
             and segment_types and segment_types[-1] == "exit"
             and finish_route.get("mode") == "automatic_final_work_extension"
         ):
-            raise ValueError("星光路线含为 TXT 生成的自动延伸段。请在路线编辑器中设置实际作业终点并验证路线。")
+            raise ValueError("星光路线含为 TXT 生成的自动延伸段。请重新规划，或在路线编辑器中设置实际作业终点。")
         segments = []
         start_index = 0
         for segment in path_result["full_path"]:
@@ -11365,8 +11376,11 @@ class MainWindow(QMainWindow):
             segments.append(geo_points[start_index:end_index])
             start_index = end_index
         points = prepare_xingguang_route(
-            segments, segment_types, preserve_vertices=bool(path_result.get("manual_route_edited")),
+            segments,
+            segment_types,
+            preserve_vertices=bool(path_result.get("manual_route_edited")),
             waypoint_mode=waypoint_mode,
+            allow_curved_turns=self.state.turn_strategy == "contour",
         )
         boundary = sanitize_field_polygon(self.state.field_boundary)
         if boundary is None:
@@ -11412,7 +11426,10 @@ class MainWindow(QMainWindow):
                     "protocol_version": "1.0", "root_field": "points",
                     "coordinate_order": ["longitude", "latitude"], "decimal_places": 10,
                     "adjacent_distance_min_exclusive_m": 1.0,
-                    "route_geometry": "straight_segments_with_in_place_turns",
+                    "route_geometry": (
+                        "sampled_contour_polyline" if self.state.turn_strategy == "contour"
+                        else "straight_segments_with_in_place_turns"
+                    ),
                     "geometry_validation": geometry,
                     "manual_route_validated": path_result.get("manual_route_validated") is True,
                     "manual_route": path_result.get("manual_route"),
@@ -12351,6 +12368,23 @@ class MainWindow(QMainWindow):
             # is only provenance for the automatically planned route and
             # must not overwrite the user's edits on exit.
             self._restore_visual_from_state()
+            # Finishing the editor is the operator's acceptance action.  Keep
+            # the actual geometry checks, but do not require a second manual
+            # validation click before export.
+            source = (self.state.path_validation or {}).get("route_geometry_source", "")
+            if str(source).startswith("manual_control_edit"):
+                try:
+                    validation = self._validate_manual_route()
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    self.log_panel.error(f"人工编辑路线检查失败：{exc}")
+                    self.lbl_status.setText("人工编辑路线存在未处理问题")
+                else:
+                    if validation.get("valid") is True:
+                        self.log_panel.success("人工编辑已确认")
+                        self.lbl_status.setText("人工编辑已确认")
+                    else:
+                        self.log_panel.error("人工编辑路线存在硬错误，请处理后再导出")
+                        self.lbl_status.setText("人工编辑路线存在硬错误")
             self._sync_task_statuses()
             self.task_panel.set_route_editing_active(False)
             self.log_panel.info("已退出路线编辑")

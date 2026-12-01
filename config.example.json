@@ -49,6 +49,7 @@
     "endpoint_shortfall_min_m": 0.5,
     "endpoint_extension_max_m": 4.0,
     "work_line_endpoint_extension_m": 0.5,
+    "headland_turn_extension_m": 1.1,
     "centerline_simplify_max_deviation_m": 0.03,
     "centerline_simplify_max_heading_change_deg": 4.0,
     "centerline_simplify_max_points": 32,

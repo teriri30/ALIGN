@@ -711,7 +711,7 @@ class Config:
 
         端点化转弯线（延长→横移→进入，两个直角）的延长段长度；转向点落在
         作物区外，避免在中心线端点原地转向碾压对向稻株。"""
-        return self._get("path_planning", "headland_turn_extension_m", default=2.0)
+        return self._get("path_planning", "headland_turn_extension_m", default=1.1)
 
     @property
     def HEADLAND_ANGLE_THRESH_DEG(self) -> float: return self._get("mask_processing", "headland_angle_thresh_deg", default=60.0)

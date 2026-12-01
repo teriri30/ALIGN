@@ -19,7 +19,7 @@ PROTOCOL_LABELS = {
     "path_txt": "编号 TXT",
     "xingguang_json": "JSON V1.0",
 }
-# 协议 -> 锁定的路线模式；None 表示不锁定（默认套圈转弯，可换其他策略）。
+# 协议 -> 默认路线模式；界面仍可选择该协议支持的其他路线模式。
 PROTOCOL_STRATEGIES = {
     "path_txt": None,
     "xingguang_json": XINGGUANG_WAYPOINT_MODE,
@@ -76,7 +76,7 @@ def preset_protocol(key, presets):
 
 
 def strategy_for_machine(key, presets):
-    """预设 -> 规划时应采用的路线模式。协议锁定时返回锁定模式，否则默认套圈。"""
+    """预设 -> 规划时的默认路线模式。"""
     locked = PROTOCOL_STRATEGIES[preset_protocol(key, presets)]
     return locked if locked else "contour"
 
@@ -84,6 +84,8 @@ def strategy_for_machine(key, presets):
 def machine_for_strategy(strategy, presets=None):
     """路线模式 -> 首个能承载它的预设（state 未记录具体预设时的回退映射）。"""
     presets = presets or resolve_machine_presets(None)
+    if strategy == XINGGUANG_WAYPOINT_MODE and XINGGUANG_MACHINE in presets:
+        return XINGGUANG_MACHINE
     for key, info in presets.items():
         locked = PROTOCOL_STRATEGIES[info["protocol"]]
         if strategy == XINGGUANG_WAYPOINT_MODE:
