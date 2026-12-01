@@ -671,10 +671,10 @@
 - 决策：
   1. `inference_done = image_loaded ∧ inference_done ∧ mask_raw`；`process_done = inference_done ∧ mask_processed ∧ mask_result`。**不再要求田块边界**。
   2. 田块不是识别的硬前置：`segment` 在"已圈选或已有掩膜"时可操作；边界缺失只让 `draw_field` 退回可重选，不连坐下游。
-  3. 失效由**动作**触发：重画/删除田块调用 `_finish_field_polygon → _invalidate_analysis_from("inference")` 清空整条下游；状态机不得从"边界为空"推断掩膜过期。
+  3. 失效由**动作**触发。已有田块或下游结果时，点击圈选先提示，默认取消。确认后 `_reset_for_field_reselection → _invalidate_analysis_from("inference", keep_route_preview=False)` 立即清空旧边界及下游，并记一笔撤销。画布只显示底图，视角保留。删除田块也使整条下游失效。状态机不得从“边界为空”推断掩膜过期。
   4. `plan` 的锁链不再包含田块（识别已产出掩膜即可继续）；其余锁链保持严格：掩膜→参数确认→作业线→选线→起点锁定。
 - 代价与取舍：若真是"边界被外部清空但掩膜仍在"的损坏存档，界面会允许在旧掩膜上继续规划。这是有意的取舍——用可恢复的宽容换掉不可恢复的"整套降级"，且这种存档本身不可能由本程序产生。
-- 测试锚点：`tests/test_task_chain.py::test_mask_derived_steps_survive_a_partially_restored_cache`、`::test_deleting_field_polygon_invalidates_every_downstream_step`、`tests/test_align_logic.py::test_cache_restore_reenables_confirmed_parameters_after_processed_mask`（断言恢复为 done）。
+- 测试锚点：`tests/test_task_chain.py::test_mask_derived_steps_survive_a_partially_restored_cache`、`::test_deleting_field_polygon_invalidates_every_downstream_step`、`tests/test_align_logic.py::test_cache_restore_reenables_confirmed_parameters_after_processed_mask`、`tests/test_canvas_state_consistency.py` 的重选交互、缓存恢复和重画回归。
 
 ## DECISION-039：进度只由真实任务驱动；卡片展开改为内容区高度动画（motion-v3）
 

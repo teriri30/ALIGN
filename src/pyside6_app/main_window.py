@@ -2990,6 +2990,10 @@ class MainWindow(QMainWindow):
 
     def _on_undo(self):
         if self.state.undo():
+            if self._field_drawing:
+                self._field_drawing = False
+                self._field_pts = []
+                self._sync_drawing_mode()
             self.log_panel.info("已撤销")
             self._restore_visual_from_state()
             self._sync_task_statuses()
@@ -4195,18 +4199,104 @@ class MainWindow(QMainWindow):
             self._on_turn_strategy_changed(keys[idx])
 
     def _on_toggle_field_drawing(self):
-        if not self._field_drawing:
-            self._forbidden_drawing = False
-            self._forbidden_pts = []
-        self._field_drawing = not self._field_drawing
-        self._sync_drawing_mode()
         if self._field_drawing:
-            self._field_pts = []
-            self.log_panel.info("田块圈选模式：点击添加顶点，点击首点闭合")
-        else:
-            self._field_pts = []
-            self._clear_field_overlay()
+            self._cancel_field_drawing()
             self.log_panel.info("已关闭田块圈选")
+            return
+        if self._tif_rgb is None:
+            self.log_panel.warn("请先导入影像，再圈选田块。")
+            return
+        if self._project_processing_busy() or self._machine_inputs_busy():
+            self.log_panel.warn("请等当前处理完成或取消后台任务后，再圈选田块。")
+            return
+
+        state = self.state
+        # DECISION-038: invalidate on the explicit replacement action, not on
+        # the absence of a boundary in a partially restored project.
+        replacing = bool(
+            state.field_boundary or state.forbidden_regions or state.forbidden_regions_confirmed
+            or state.inference_done or state.mask_raw is not None or state.mask_result is not None
+            or state.centerline_catalog or state.work_band_catalog
+            or state.entry_point or state.exit_point or state.unload_points
+            or state.auto_path_planned or state.path_points or self._stale_path_preview
+            or self._machine_route_preview
+        )
+        if replacing and QMessageBox.question(
+            self,
+            "重新圈选田块？",
+            "重新圈选会立即清除旧田块边界、禁行区、识别与掩膜结果、作业线、"
+            "起终点与卸粮点、路径及演示和导出状态。\n\n"
+            "底图和设置会保留。可用撤销恢复原进度。\n\n确认重新圈选？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        if self._reference_drawing:
+            self._exit_reference_mode()
+            if self._reference_drawing:
+                return
+        if self._calibration_drawing:
+            self._set_calibration_mode(False)
+        if self._route_edit_active:
+            self._on_route_edit_requested()
+        if self._measure_tool:
+            self.image_view._measure_buttons[self._measure_tool].setChecked(False)
+            self._on_measure_tool_changed("")
+        self._forbidden_drawing = False
+        self._forbidden_pts = []
+        self.image_view.viewer.clear_overlay_layer("interaction_forbidden")
+        self._field_drawing = True
+        self._field_pts = []
+        self.state.entry_exit_mode = False
+        if replacing:
+            self._reset_for_field_reselection()
+        self._sync_drawing_mode()
+        self.log_panel.info("田块圈选模式：点击添加顶点，点击首点闭合")
+
+    def _reset_for_field_reselection(self):
+        # DECISION-025/061: capture one undo step, invalidate the old results,
+        # then clear the overlays without replacing the base image or view.
+        self._save_system_undo("重新圈选田块")
+        self._service_point_replan_timer.stop()
+        self._clear_service_point_drag_preview()
+        self.state._drag_entry_exit = None
+        self.state.selected_type = None
+        self.state.selected_idx = -1
+        self._pending_segment_display = False
+        self._show_mask_before = False
+        self.state.safe_update(
+            field_boundary=[],
+            field_original_boundary=[],
+            field_area_m2=0.0,
+            forbidden_regions=[],
+            forbidden_regions_confirmed=False,
+            mask_offset_x=0,
+            mask_offset_y=0,
+            smooth_original_mask=None,
+            smoothed_result=None,
+            _show_original=False,
+            band_list=[],
+            corridors=[],
+            last_rolling_rate=0.0,
+            last_crop_mask_geometric_coverage_pct=0.0,
+            last_planned_target_geometric_coverage_pct=0.0,
+            last_detected_mask_geometric_coverage_pct=0.0,
+            last_field_efficiency=0.0,
+        )
+        self._invalidate_analysis_from("inference", keep_route_preview=False)
+        self.image_view.viewer.clear_overlays()
+        self.image_view.set_route_display_visible(False)
+        self._sync_display_layer_availability()
+        self._refresh_service_points_panel()
+        self._refresh_state()
+        self._log_action("field.reselect", "clear_downstream")
+
+    def _cancel_field_drawing(self):
+        self._field_drawing = False
+        self._field_pts = []
+        self._clear_field_overlay()
+        self._sync_drawing_mode()
+
     def _on_viewer_mouse_pressed(self, x, y, button):
         if self._measure_tool and self._handle_measure_click(x, y, button):
             return
@@ -4351,10 +4441,8 @@ class MainWindow(QMainWindow):
 
     def _redraw_field_overlay(self, mouse_pos=None):
         viewer = self.image_view.viewer
-        # The in-progress polygon is an interaction layer.  Keep the base TIF
-        # and completed analysis layers intact while the user is clicking.
+        # The in-progress polygon is an interaction layer over the base TIF.
         viewer.clear_overlay_layer("interaction_field")
-        viewer.clear_overlay_layer("field_boundary")
         viewer.begin_overlay_layer("interaction_field")
         pts = self._field_pts
         lw = self._field_line_width()
@@ -4407,10 +4495,14 @@ class MainWindow(QMainWindow):
             self._invalidate_analysis_from(
                 "inference",
                 "田块边界已变化，必须重新识别、处理和规划",
+                keep_route_preview=False,
             )
         self._field_drawing = False
+        self._field_pts = []
         self._sync_drawing_mode()
-        self._draw_field_boundary()
+        self._clear_field_overlay()
+        self._sync_display_layer_availability()
+        self._draw_reference_lines_overlay()
         area_info = self._estimate_field_area(points)
         if geometry_report.get("repaired"):
             self.log_panel.info(
