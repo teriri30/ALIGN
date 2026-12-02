@@ -100,6 +100,9 @@ def test_task_guidance_maps_all_common_flow_blockers_to_a_task_card():
         ("请先完成作物识别", "segment"),
         ("请先完成 作物识别和掩膜优化", "process"),
         ("请先退出路线编辑或测量工具", "plan"),
+        ("项目缓存缺少 mask.npz，无法导出标定案例；请点击：掩膜优化，重新处理掩膜", "process"),
+        ("缺少米制比例，无法导出标定案例；请点击：影像导入，检查地理坐标", "import_img"),
+        ("当前没有打开的项目，无法保存参考线；请点击：影像导入，打开项目", "import_img"),
     ]
     for blocker, expected_target in cases:
         guidance = build_task_guidance("export", blocker)
@@ -116,7 +119,10 @@ def test_task_panel_persistent_guidance_jumps_to_blocking_card():
     panel.show()
     app.processEvents()
 
-    panel.show_task_guidance("export", "先完成掩膜优化")
+    panel.show_task_guidance(
+        "centerline_select",
+        "项目缓存缺少 mask.npz，无法导出标定案例；请点击：掩膜优化，重新处理掩膜",
+    )
     assert panel._guidance_bar.isVisible()
     assert panel._guidance_label.text() == "请点击：1. 掩膜优化"
 

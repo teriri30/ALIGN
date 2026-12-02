@@ -1288,7 +1288,7 @@ class ActionLogDialog(QDialog):
                 QMessageBox.warning(
                     self,
                     "导出失败",
-                    f"{exc}\n请回到操作记录窗口，点击“导出副本…”重新选择保存位置。",
+                    f"{exc}\n请确认用户目录下的 ALIGN_操作记录 文件夹可写，再回到本窗口点击「导出副本…」。",
                 )
                 return
             if destination:

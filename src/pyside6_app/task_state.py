@@ -98,7 +98,12 @@ def build_task_guidance(blocked_task: str, blocker: Optional[str] = None) -> Tas
     """
     blocked_task = str(blocked_task or "")
     blocker_text = str(blocker or "")
+    _, _, instruction = blocker_text.partition("请点击：")
+    instruction = instruction.strip().removeprefix("1. ")
     target_task = next(
+        (tid for tid, label in TASK_LABELS.items() if instruction.startswith(label)),
+        None,
+    ) or next(
         (
             target
             for phrase, target in _BLOCKER_TARGETS.items()

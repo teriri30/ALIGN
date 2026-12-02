@@ -2579,7 +2579,7 @@ class MainWindow(QMainWindow):
 
     def _on_save_project(self):
         if not self._tif_path:
-            self.log_panel.info("请先打开影像或项目。")
+            self._guide_blocked_action("import_img", "当前没有打开的项目。请点击：影像导入，打开影像后再保存项目。")
             return
         try:
             from cache import save_project_state, wait_for_project_state_saves
@@ -2588,8 +2588,9 @@ class MainWindow(QMainWindow):
             self.log_panel.success("项目已保存")
             self.lbl_status.setText("项目已保存")
         except Exception as e:
-            self.log_panel.error(f"项目保存失败: {e}")
-            QMessageBox.warning(self, "项目保存失败", str(e))
+            message = f"{e}\n请确认项目所在磁盘有可用空间、缓存目录可写，再点「文件 → 保存项目」。"
+            self.log_panel.error(f"项目保存失败：{message}")
+            QMessageBox.warning(self, "项目保存失败", message)
 
     def _on_open_tif(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -4487,7 +4488,7 @@ class MainWindow(QMainWindow):
 
     def _finish_field_polygon(self):
         if len(self._field_pts) < 3:
-            self.log_panel.error("至少需要 3 个点")
+            self.log_panel.error("请在影像上圈出至少 3 个田块顶点，再点击首点闭合边界。")
             return
         points, geometry_report = self._normalise_field_boundary(self._field_pts)
         if points is None:
@@ -4669,13 +4670,16 @@ class MainWindow(QMainWindow):
 
     def _finish_forbidden_polygon(self):
         if len(self._forbidden_pts) < 3:
+            self.log_panel.warn("请在田块内点出至少 3 个禁行区顶点，再点击首点闭合。")
             return
         field = np.asarray(getattr(self.state, "field_boundary", []), dtype=np.float32)
         if any(
             cv2.pointPolygonTest(field, (float(x), float(y)), False) < 0
             for x, y in self._forbidden_pts
         ):
-            QMessageBox.warning(self, "禁行区越界", "禁行区必须完全位于已确认的田块边界内。")
+            self.log_panel.warn(
+                "禁行区有顶点落在田块边界外。请在画布上右键取消本次绘制，再点「路径规划 → 绘制」，把顶点画在田块内。"
+            )
             return
         self._save_system_undo("新增禁行区")
         regions = list(getattr(self.state, "forbidden_regions", []) or [])
@@ -6183,7 +6187,7 @@ class MainWindow(QMainWindow):
 
         payload = self._operator_paths_payload()
         if not payload.get("lines"):
-            self.log_panel.warn("当前项目还没有标定线，先标定再导出。")
+            self.log_panel.warn("当前项目还没有标定线。请点「工具 → 作业线标定（人工纠偏）→ 开始 / 结束标定」，在图上标定后再导出。")
             return
         scale = self._calibration_scale()
         if not scale:
@@ -7239,17 +7243,17 @@ class MainWindow(QMainWindow):
         if not getattr(self.state, "forbidden_regions_confirmed", False):
             self.state.safe_update(forbidden_regions_confirmed=True)
         missing = []
-        if len(getattr(self.state, "field_boundary", []) or []) < 3:
-            missing.append("田块边界")
-        if not isinstance(mask_result.get("planning_support_mask"), np.ndarray):
-            missing.append("场地支撑层")
         if not self.geo.is_ready():
-            missing.append("GeoTIFF 地理坐标")
+            missing.append(("GeoTIFF 地理坐标", "影像导入，打开带有效地理坐标的 GeoTIFF"))
+        if len(getattr(self.state, "field_boundary", []) or []) < 3:
+            missing.append(("田块边界", "田块圈选，在原图上圈出田块边界"))
+        if not isinstance(mask_result.get("planning_support_mask"), np.ndarray):
+            missing.append(("场地支撑层", "掩膜优化，重新处理掩膜"))
         if missing:
             self._guide_blocked_action(
                 "plan",
-                "规划前检查未通过：缺少 " + "、".join(missing)
-                + "；请点击：影像导入、田块圈选或掩膜优化，补齐后再生成路径",
+                "规划前缺少 " + "、".join(name for name, _ in missing)
+                + f"。请点击：{missing[0][1]}，然后再生成路径。",
             )
             return False
         return True
@@ -8053,7 +8057,7 @@ class MainWindow(QMainWindow):
         message = (
             f"{label} 导出已停止。\n\n"
             f"{error}\n\n"
-            "请检查当前路径和 GeoTIFF 坐标信息后重试。"
+            "请回到「路径规划」检查路线。若提示地理坐标有问题，请在「影像导入」打开带有效坐标的 GeoTIFF，再重新规划和导出。"
         )
         self.log_panel.error(message.replace("\n", " "))
         QMessageBox.warning(self, f"{label} 导出失败", message)
@@ -12228,7 +12232,9 @@ class MainWindow(QMainWindow):
         previous = self._effective_harvester_params(self.state.harvester_params)
         params = self._effective_harvester_params({**previous, **values})
         if require_cutter_offset and not params.get("cutter_forward_offset_m"):
-            self.log_panel.warn("农机参数不完整：割刀前置距离必须根据实际收获机测量，不能由系统推荐或推算。")
+            self._guide_blocked_action(
+                "plan", "缺少实测的割刀前置距离。请点击：路径规划中的机具预设 → 管理，编辑当前预设并填写实测值。"
+            )
             return False
         previous_sources = self._normalise_harvester_param_sources(
             previous,
@@ -12432,14 +12438,18 @@ class MainWindow(QMainWindow):
                 try:
                     validation = self._validate_manual_route()
                 except (TypeError, ValueError, RuntimeError) as exc:
-                    self.log_panel.error(f"人工编辑路线检查失败：{exc}")
+                    self.log_panel.error(f"人工编辑路线检查失败：{exc}。请点「路径规划 → 编辑路线」，检查报错路段后点「完成编辑」。")
                     self.lbl_status.setText("人工编辑路线存在未处理问题")
                 else:
                     if validation.get("valid") is True:
                         self.log_panel.success("人工编辑已确认")
                         self.lbl_status.setText("人工编辑已确认")
                     else:
-                        self.log_panel.error("人工编辑路线存在硬错误，请处理后再导出")
+                        issues = "；".join(str(issue) for issue in (validation.get("issues") or [])[:3])
+                        detail = f"{issues}。" if issues else "路线几何检查未通过。"
+                        self.log_panel.error(
+                            detail + "请点「路径规划 → 编辑路线」修正对应路段，再点「完成编辑」后导出。"
+                        )
                         self.lbl_status.setText("人工编辑路线存在硬错误")
             self._sync_task_statuses()
             self.task_panel.set_route_editing_active(False)
