@@ -360,3 +360,33 @@ def test_geo_export_warns_but_allows_route_point_outside_field(monkeypatch, forb
             assert path_result["validation"]["valid"] is False
     finally:
         window.close()
+
+
+def test_compatibility_test_export_success_warns_not_for_machine_use(monkeypatch):
+    """兼容格式测试文件成功生成后，必须明确说明不能直接上机。"""
+    from PySide6.QtWidgets import QFileDialog
+
+    QApplication.instance() or QApplication([])
+    window = MainWindow()
+    messages = []
+    monkeypatch.setattr(
+        QFileDialog, "getExistingDirectory", lambda *_args, **_kwargs: "C:/uat"
+    )
+    monkeypatch.setattr(
+        window,
+        "_export_candidate_path",
+        lambda *_args, **_kwargs: (
+            "C:/uat/001.txt", "C:/uat/001.txt.manifest.json"
+        ),
+    )
+    monkeypatch.setattr(
+        window.image_view, "set_route_display_mode", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(window.log_panel, "success", messages.append)
+
+    window._on_export_machine_compatibility_path()
+
+    assert "兼容测试文件" in window.lbl_status.text()
+    assert "不可直接上机" in window.lbl_status.text()
+    assert any("不可直接上机" in message for message in messages)
+    window.close()

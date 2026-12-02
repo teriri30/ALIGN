@@ -11557,10 +11557,11 @@ class MainWindow(QMainWindow):
             message = (
                 f"已导出编号 TXT 路径：{os.path.dirname(route_path)}，首份为 {os.path.basename(route_path)}；"
                 "转弯已压缩为端点直线，记录格式严格匹配终端样例，状态码固定为 2；"
-                "已回读校验全部 TXT 与 manifest，画布已切换到“TXT 路径”视图"
+                "已回读校验全部 TXT 与 manifest，画布已切换到“TXT 路径”视图。"
+                "此文件仅供兼容性测试和预览，不可直接上机执行。"
             )
             self.log_panel.success(message)
-            self.lbl_status.setText("农机兼容测试文件导出完成")
+            self.lbl_status.setText("兼容测试文件导出完成（仅供测试，不可直接上机）")
         except Exception as e:
             if QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
