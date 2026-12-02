@@ -63,6 +63,50 @@ def test_task_guidance_keeps_intermediate_steps_in_order():
     assert guidance.prompt == "请点击：1. 选择作业线"
 
 
+def test_blocked_flow_messages_name_the_next_clickable_task():
+    """流程阻塞必须指出去哪一步，不允许只留下无操作入口的拒绝。"""
+    source = Path(__file__).resolve().parents[1] / "src" / "pyside6_app" / "main_window.py"
+    text = source.read_text(encoding="utf-8")
+    for phrase in (
+        "请先配置收割机参数",
+        "缺少割刀前置距离",
+        "请先加载影像",
+        "请先完成作物识别",
+        "请先生成路径后再开始模拟演示",
+        "当前没有打开的项目，无法保存参考线",
+        "模型加载失败：后台结果缺少有效模型身份",
+        "割刀前置距离未设置",
+        "内置预设不可删除",
+    ):
+        position = text.find(phrase)
+        assert position >= 0, phrase
+        window = text[position:position + 240]
+        assert "请点击：" in window, phrase
+
+
+def test_task_guidance_maps_all_common_flow_blockers_to_a_task_card():
+    """流程入口被拦时，提示必须能落到具体任务卡，而不是只报原因。"""
+    from pyside6_app.task_state import build_task_guidance
+
+    cases = [
+        ("请先导入影像", "import_img"),
+        ("请先完成田块圈选", "draw_field"),
+        ("请先进入参考线标注", "draw_field"),
+        ("请先生成作业线", "centerline_generate"),
+        ("请先配置收割机参数", "plan"),
+        ("缺少割刀前置距离", "plan"),
+        ("请先完成掩膜优化", "process"),
+        ("请先生成路径", "plan"),
+        ("请先完成作物识别", "segment"),
+        ("请先完成 作物识别和掩膜优化", "process"),
+        ("请先退出路线编辑或测量工具", "plan"),
+    ]
+    for blocker, expected_target in cases:
+        guidance = build_task_guidance("export", blocker)
+        assert guidance.target_task == expected_target, blocker
+        assert guidance.prompt.startswith("请点击："), blocker
+
+
 def test_task_panel_persistent_guidance_jumps_to_blocking_card():
     """底部引导必须能把用户直接带到阻塞步骤所在的卡片。"""
     from pyside6_app.panels import TaskPanel
@@ -728,7 +772,7 @@ def test_mask_processing_rejects_historical_mask_without_active_model(monkeypatc
 
     assert messages == [
         "当前掩膜来自历史模型缓存，但该模型尚未加载；"
-        "请先加载同一模型，或重新执行 作物识别后再处理掩膜。"
+        "请点击：作物识别，加载同一模型，或重新执行作物识别"
     ]
     window.close()
 

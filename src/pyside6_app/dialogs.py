@@ -467,7 +467,8 @@ class HarvesterParamsDialog(QDialog):
                 self,
                 "缺少实测参数",
                 "请填写履带接地区域几何中心到割刀切割线的水平前向距离。\n"
-                "系统不会根据机身尺寸推算该值。",
+                "系统不会根据机身尺寸推算该值。\n"
+                "请在本窗口填写后，再点击“确定”。",
             )
             self.spin_cutter_offset.setFocus()
             return
@@ -513,7 +514,11 @@ class MachinePresetEditDialog(HarvesterParamsDialog):
 
     def accept(self):
         if not self.label_edit.text().strip():
-            QMessageBox.warning(self, "缺少预设名称", "请填写预设名称（1-24 个字符）。")
+            QMessageBox.warning(
+                self,
+                "缺少预设名称",
+                "请在本窗口填写预设名称（1-24 个字符），再点击“确定”。",
+            )
             self.label_edit.setFocus()
             return
         super().accept()
@@ -1280,7 +1285,11 @@ class ActionLogDialog(QDialog):
             try:
                 destination = export_callback()
             except Exception as exc:  # 导出失败要说清楚，不能静默
-                QMessageBox.warning(self, "导出失败", str(exc))
+                QMessageBox.warning(
+                    self,
+                    "导出失败",
+                    f"{exc}\n请回到操作记录窗口，点击“导出副本…”重新选择保存位置。",
+                )
                 return
             if destination:
                 QMessageBox.information(self, "已导出", "操作记录已导出到：\n%s" % destination)

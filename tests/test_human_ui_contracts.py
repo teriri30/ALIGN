@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """反直觉交互契约：文案和可操作范围必须与真实行为一致。"""
 import os
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 

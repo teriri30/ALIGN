@@ -2494,7 +2494,8 @@ class MainWindow(QMainWindow):
                     self.route_info.update_route(restored_path, restored_path.get("validation", {}))
             elif path_restore["historical_path_present"]:
                 self.log_panel.warn(
-                    "缓存路线缺少可编辑的 canonical segment 语义，已仅作为历史记录处理"
+                    "缓存路线缺少可编辑的 canonical segment 语义，已仅作为历史记录处理；"
+                    "如需继续修改，请点击：路径规划，重新生成路径"
                 )
             if path_restore["restore_editable_path"] and self.state.mask_processed:
                 self.task_panel.set_task_status("plan", "done")
@@ -2890,7 +2891,10 @@ class MainWindow(QMainWindow):
             self._restore_model_selector()
             self._finish_model_load_ui()
             self.lbl_status.setText("模型加载失败")
-            self.log_panel.error("模型加载失败: 后台结果缺少有效模型身份")
+            self._guide_blocked_action(
+                "segment",
+                "模型加载失败：后台结果缺少有效模型身份；请点击：作物识别，重新打开模型选择框加载模型",
+            )
             return
 
         pending = dict(getattr(self, "_pending_model_load", {}) or {})
@@ -4218,7 +4222,7 @@ class MainWindow(QMainWindow):
             self.log_panel.info("已关闭田块圈选")
             return
         if self._tif_rgb is None:
-            self.log_panel.warn("请先导入影像，再圈选田块。")
+            self._guide_blocked_action("draw_field", "请先导入影像，再圈选田块")
             return
         if self._project_processing_busy() or self._machine_inputs_busy():
             self.log_panel.warn("请等当前处理完成或取消后台任务后，再圈选田块。")
@@ -4489,7 +4493,7 @@ class MainWindow(QMainWindow):
         if points is None:
             self.log_panel.error(
                 "田块边界自相交，且截掉的面积超过允许范围，无法在不改变圈选范围的前提下修复；"
-                "请重新圈选田块边界"
+                "请点击：田块圈选，重新圈选田块边界"
             )
             return
         area_m2 = self._field_area_m2(points)
@@ -4619,7 +4623,7 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_forbidden_drawing(self):
         if not getattr(self.state, "field_boundary", None):
-            self.log_panel.warn("请先完成田块圈选，再绘制禁行区。")
+            self._guide_blocked_action("draw_field", "请先完成田块圈选，再绘制禁行区")
             return
         self._field_drawing = False
         self._field_pts = []
@@ -4744,7 +4748,7 @@ class MainWindow(QMainWindow):
             self._exit_reference_mode()
             return
         if not str(getattr(self.state, "tif_path", "") or ""):
-            self.log_panel.warn("请先导入影像，再标注参考线。")
+            self._guide_blocked_action("draw_field", "请先导入影像，再标注参考线")
             return
         if self._field_drawing:
             self._field_drawing = False
@@ -5026,7 +5030,9 @@ class MainWindow(QMainWindow):
             return False
         tif = str(getattr(self.state, "tif_path", "") or "")
         if not tif:
-            self.log_panel.warn("当前没有打开的项目，无法保存参考线。")
+            self._guide_blocked_action(
+                "draw_field", "当前没有打开的项目，无法保存参考线；请点击：影像导入，打开项目"
+            )
             return False
         payload = deepcopy(self._reference_lines_payload() or {})
         if not payload or payload.get("schema") != reference_lines.SCHEMA:
@@ -5312,7 +5318,7 @@ class MainWindow(QMainWindow):
     def _on_finish_reference_line(self):
         """菜单里的“完成当前参考线”：与双击等价，避免用户找不到收线手势。"""
         if not self._reference_drawing:
-            self.log_panel.warn("请先进入参考线标注（第 1 遍或第 2 遍）。")
+            self._guide_blocked_action("draw_field", "请先进入参考线标注（第 1 遍或第 2 遍）")
             return
         if len(self._reference_pts) < 2:
             self.log_panel.warn("至少需要 2 个桩点，当前 %d 个。" % len(self._reference_pts))
@@ -5694,13 +5700,13 @@ class MainWindow(QMainWindow):
             self.log_panel.info("已退出作业线标定")
             return
         if not str(getattr(self.state, "tif_path", "") or ""):
-            self.log_panel.warn("请先导入影像，再进行作业线标定。")
+            self._guide_blocked_action("centerline_select", "请先导入影像，再进行作业线标定")
             return
         if not self._calibration_items():
-            self.log_panel.warn("请先生成作业线，再标定。")
+            self._guide_blocked_action("centerline_select", "请先生成作业线，再标定")
             return
         if self._route_edit_active or self._measure_tool:
-            self.log_panel.warn("请先退出路线编辑或测量工具，再进入作业线标定。")
+            self._guide_blocked_action("centerline_select", "请先退出路线编辑或测量工具，再进入作业线标定")
             return
         if self._reference_drawing:
             # 进标定前先保存手上未完成的参考线，不能一换工具就丢。
@@ -5958,7 +5964,7 @@ class MainWindow(QMainWindow):
             return False
         scale = self._calibration_scale()
         if not scale:
-            self.log_panel.warn("缺少米制比例，无法保存标定。")
+            self._guide_blocked_action("centerline_select", "缺少米制比例，无法保存标定；请回到影像导入卡片检查 GeoTIFF 地理坐标")
             return False
         self._calibration_history.append((item_id, list(state["edits"])))
         state["edits"] = list(state["edits"]) + [dict(edit)]
@@ -6074,7 +6080,9 @@ class MainWindow(QMainWindow):
             return
         item_id = self._calibration_item_id
         if not item_id:
-            self.log_panel.warn("请先在图上点选一条要清除标定的作业线。")
+            self._guide_blocked_action(
+                "centerline_select", "请先在图上点选一条要清除标定的作业线"
+            )
             return
         try:
             removed = self._delete_calibration_record(item_id)
@@ -6179,7 +6187,10 @@ class MainWindow(QMainWindow):
             return
         scale = self._calibration_scale()
         if not scale:
-            self.log_panel.warn("缺少米制比例，无法导出标定案例。")
+            self._guide_blocked_action(
+                "centerline_select",
+                "缺少米制比例，无法导出标定案例；请点击：影像导入，检查 GeoTIFF 地理坐标",
+            )
             return
         import cache
 
@@ -6191,7 +6202,9 @@ class MainWindow(QMainWindow):
         except Exception:
             mask_path = ""
         if not mask_path or not os.path.isfile(mask_path):
-            self.log_panel.warn("项目缓存缺少 mask.npz，无法导出标定案例。")
+            self._guide_blocked_action(
+                "process", "项目缓存缺少 mask.npz，无法导出标定案例；请点击：掩膜优化，重新处理掩膜"
+            )
             return
         bands = []
         mapping = {}
@@ -6241,7 +6254,9 @@ class MainWindow(QMainWindow):
                 "edits": record.get("edits") or [],
             })
         if not operator_lines:
-            self.log_panel.warn("标定线没有匹配到带几何，无法导出案例。")
+            self._guide_blocked_action(
+                "centerline_select", "标定线没有匹配到带几何，无法导出案例；请点击：选择作业线，重新选择作业线"
+            )
             return
         case = {
             "schema": centerline_calibration.SCHEMA,
@@ -7010,7 +7025,7 @@ class MainWindow(QMainWindow):
     def _on_recommend_service_points(self):
         """Recommend the required start while leaving the end optional."""
         if not getattr(self.state, "mask_processed", False):
-            self.log_panel.warn("请先完成掩膜优化，再推荐起点。")
+            self._guide_blocked_action("process", "请先完成掩膜优化，再推荐起点")
             return False
         before = getattr(self.state, "entry_point", None)
         self._suggest_service_points()
@@ -7165,7 +7180,11 @@ class MainWindow(QMainWindow):
                 from provenance import file_sha256
                 current_model_sha256 = file_sha256(model_path)
             except OSError as exc:
-                QMessageBox.warning(self, "模型文件不可用", f"无法读取当前模型文件：{exc}")
+                self._guide_blocked_action(
+                    "segment",
+                    f"模型文件不可用，无法读取当前模型文件：{exc}；"
+                    "请点击：作物识别，重新选择可用模型",
+                )
                 return
             loaded_model_sha256 = str(getattr(self.state, "model_sha256", "") or "")
             if loaded_model_sha256 and loaded_model_sha256 != current_model_sha256:
@@ -7227,7 +7246,11 @@ class MainWindow(QMainWindow):
         if not self.geo.is_ready():
             missing.append("GeoTIFF 地理坐标")
         if missing:
-            self.log_panel.warn("规划前检查未通过：缺少 " + "、".join(missing) + "，请补齐后再生成田间试验路径。")
+            self._guide_blocked_action(
+                "plan",
+                "规划前检查未通过：缺少 " + "、".join(missing)
+                + "；请点击：影像导入、田块圈选或掩膜优化，补齐后再生成路径",
+            )
             return False
         return True
 
@@ -7237,9 +7260,10 @@ class MainWindow(QMainWindow):
         self.task_panel.show_task_guidance(
             blocked_task, blocker, force=True
         )
-        self.log_panel.warn(
-            f"{blocker}；请点击：{guidance.prompt.removeprefix('请点击：')}"
-        )
+        message = str(blocker or "")
+        if "请点击：" not in message:
+            message = f"{message}；{guidance.prompt}"
+        self.log_panel.warn(message)
 
     def _on_plan(self):
         self._log_action(
@@ -7299,12 +7323,17 @@ class MainWindow(QMainWindow):
             self.state.safe_update(exit_point=None, exit_point_locked=False)
             xp = None
         if not hp.get("cutter_width_m"):
-            self.log_panel.warn("请先配置收割机参数")
+            self._guide_blocked_action(
+                "plan",
+                "请先配置收割机参数；请点击：路径规划中的机具预设→管理，填写实际机具尺寸",
+            )
             return
         if not hp.get("cutter_forward_offset_m"):
-            self.log_panel.warn(
+            self._guide_blocked_action(
+                "plan",
                 "缺少割刀前置距离：请在农机参数中实测填写履带接地区域几何中心到"
-                "割刀切割线的水平前向距离（影响田头端部作物掩膜几何覆盖）"
+                "割刀切割线的水平前向距离（影响田头端部作物掩膜几何覆盖）；"
+                "请点击：路径规划中的机具预设→管理"
             )
             return
         if self._has_background_worker():
@@ -7319,7 +7348,9 @@ class MainWindow(QMainWindow):
                 mask_result.get("processed_mask").shape,
             )
         except Exception as exc:
-            QMessageBox.warning(self, "地理尺度不可用", str(exc))
+            self._guide_blocked_action(
+                "import_img", f"地理尺度不可用：{exc}；请点击：影像导入，检查 GeoTIFF 地理坐标"
+            )
             return
 
         if not self._planning_preflight(mask_result):
@@ -7361,12 +7392,14 @@ class MainWindow(QMainWindow):
     def _on_run(self):
         self._log_action("inference.request", "segment")
         if self._tif_rgb is None:
-            self.log_panel.warn("请先加载影像")
+            self._guide_blocked_action("segment", "请先加载影像；请点击：影像导入，打开 GeoTIFF")
             return
         if not self.model_engine.is_loaded() and not self._ensure_model_loaded():
-            self.log_panel.warn(
-                "模型正在后台加载，请稍候" if getattr(self, "_model_load_in_progress", False)
-                else "请先加载模型"
+            self._guide_blocked_action(
+                "segment",
+                "模型正在后台加载，请稍候；完成后请点击：作物识别，运行识别"
+                if getattr(self, "_model_load_in_progress", False)
+                else "请先加载模型；请点击：作物识别，打开模型选择框加载模型",
             )
             return
         self._on_segment()
@@ -9082,16 +9115,17 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         if mask is None:
-            self.log_panel.warn("请先完成 作物识别")
+            self._guide_blocked_action("process", "请先完成作物识别；请点击：作物识别，运行识别")
             return
         if (
             getattr(self.state, "inference_done", False) is True
             and getattr(self.state, "cache_model_matches_active_engine", True)
             is False
         ):
-            self.log_panel.warn(
+            self._guide_blocked_action(
+                "process",
                 "当前掩膜来自历史模型缓存，但该模型尚未加载；"
-                "请先加载同一模型，或重新执行 作物识别后再处理掩膜。"
+                "请点击：作物识别，加载同一模型，或重新执行作物识别",
             )
             return
         if self._has_background_worker():
@@ -9101,7 +9135,9 @@ class MainWindow(QMainWindow):
             from pyside6_app.workers import require_metric_scale
             require_metric_scale(self.geo, self.state, mask.shape)
         except Exception as exc:
-            QMessageBox.warning(self, "地理尺度不可用", str(exc))
+            self._guide_blocked_action(
+                "import_img", f"地理尺度不可用：{exc}；请点击：影像导入，检查 GeoTIFF 地理坐标"
+            )
             return
         self._save_system_undo("掩膜优化")
         self._invalidate_analysis_from(
@@ -9183,7 +9219,9 @@ class MainWindow(QMainWindow):
             or not tif_path
             or not os.path.isfile(tif_path)
         ):
-            self.log_panel.error("请先加载影像，再导出快照。")
+            message = "请先加载影像，再导出快照；请点击：影像导入，打开 GeoTIFF"
+            self.log_panel.error(message)
+            self._guide_blocked_action("import_img", message)
             return
         if self._has_background_worker():
             self.log_panel.warn(
@@ -9596,7 +9634,7 @@ class MainWindow(QMainWindow):
     def _on_toggle_mask_compare(self):
         """DECISION-004: compare the immutable source image with current state."""
         if self._tif_rgb is None:
-            self.log_panel.error("请先加载原始影像")
+            self._guide_blocked_action("import_img", "请先加载原始影像")
             return
         # Comparing is a layer swap, not a navigation command.  Preserve the
         # exact image-space viewport so a magnified crop stays in place.
@@ -10892,11 +10930,13 @@ class MainWindow(QMainWindow):
         path = self._normalise_path_result(pr.get("path", {}))
         auto_segs = self.state.auto_path_segments
         if not auto_segs and not path:
-            self.log_panel.warn("请先生成路径后再开始模拟演示。")
+            self._guide_blocked_action("plan", "请先生成路径后再开始模拟演示")
             return
         segments = self._build_anim_segments(path, auto_segs)
         if not segments:
-            self.log_panel.warn("路径点不足：当前路径点不足，无法进行模拟演示，请重新执行路径规划。")
+            self._guide_blocked_action(
+                "plan", "路径点不足，无法进行模拟演示；请点击：路径规划，重新执行路径规划"
+            )
             return
         # DECISION-012: simulation always takes over from the continuous
         # canonical route.  The machine-file control chords remain available
@@ -11917,7 +11957,7 @@ class MainWindow(QMainWindow):
             or raw_mask.ndim != 2
             or not isinstance(self._tif_rgb, np.ndarray)
         ):
-            self.log_panel.warn("请先完成 作物识别，再导出识别诊断。")
+            self._guide_blocked_action("segment", "请先完成作物识别，再导出识别诊断")
             return
         default_path = self._next_diagnostic_default_path("识别")
         path, _ = QFileDialog.getSaveFileName(
@@ -11974,7 +12014,7 @@ class MainWindow(QMainWindow):
         mask_result = getattr(self.state, "mask_result", None) or {}
         processed = mask_result.get("processed_mask") if isinstance(mask_result, dict) else None
         if not isinstance(raw_mask, np.ndarray) or not isinstance(processed, np.ndarray):
-            self.log_panel.warn("请先完成 作物识别和掩膜优化。")
+            self._guide_blocked_action("process", "请先完成作物识别和掩膜优化")
             return
         default_name = self._next_diagnostic_default_path("掩膜优化")
         path, _ = QFileDialog.getSaveFileName(
@@ -12128,7 +12168,7 @@ class MainWindow(QMainWindow):
         presets = self._machine_presets()
         info = presets.get(key)
         if not info or info.get("builtin"):
-            self.log_panel.warn("内置预设不可删除，可编辑名称、协议与尺寸")
+            self.log_panel.warn("内置预设不可删除；请点击：路径规划中的机具预设→管理，编辑名称、协议与尺寸")
             return
         config_data = self.cfg.snapshot()
         config_data.get("harvester_presets", {}).pop(key, None)
@@ -12268,7 +12308,9 @@ class MainWindow(QMainWindow):
                 f"参数来源仍为{source_label}；当前参数建议用于几何规划，请按实际机具补充测量"
             )
         if not cutter_offset:
-            self.log_panel.warn("割刀前置距离未设置；路径规划前仍需按实际收获机测量填写")
+            self._guide_blocked_action(
+                "plan", "割刀前置距离未设置；请点击：路径规划中的机具预设→管理，按实际收获机测量填写"
+            )
         return True
 
     def _on_settings_dialog(self):
