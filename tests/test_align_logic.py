@@ -35,6 +35,23 @@ def test_task_guidance_builds_numbered_click_path_to_first_missing_step():
     assert guidance.prompt == "请点击：1. 掩膜优化"
 
 
+def test_task_guidance_maps_common_action_blockers_to_clickable_workflow_steps():
+    from pyside6_app.task_state import build_task_guidance
+
+    cases = [
+        ("请先导入影像，再圈选田块", "import_img", "影像导入"),
+        ("请先完成作物识别", "segment", "作物识别"),
+        ("请先完成掩膜优化", "process", "掩膜优化"),
+        ("请先设置并确认起点", "entry", "起点"),
+        ("模型未加载，请在模型选择框加载模型", "segment", "作物识别"),
+    ]
+    for blocker, expected_target, expected_label in cases:
+        guidance = build_task_guidance("plan", blocker)
+        assert guidance.target_task == expected_target
+        assert expected_label in guidance.prompt
+        assert guidance.prompt.startswith("请点击：")
+
+
 def test_task_guidance_keeps_intermediate_steps_in_order():
     """跨多步时提示按任务顺序列出，用户知道从哪里点到哪里。"""
     from pyside6_app.task_state import build_task_guidance

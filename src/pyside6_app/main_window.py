@@ -57,7 +57,7 @@ from pyside6_app.styles import (
     COLORS, ThemeManager, ThemeMode, THEMES, build_stylesheet,
     FONT_FAMILIES, FONT_POINT_SIZE, set_ui_scale, ui_scale,
 )
-from pyside6_app.task_state import TASK_ORDER, TASK_LABELS, derive_task_statuses, rollback_summary
+from pyside6_app.task_state import TASK_ORDER, TASK_LABELS, derive_task_statuses, rollback_summary, build_task_guidance
 from workflow import WorkflowUpdater, AnimationEngine
 from xingguang_export import XINGGUANG_WAYPOINT_MODE
 from harvester_presets import (
@@ -7141,10 +7141,10 @@ class MainWindow(QMainWindow):
             )
             return
         if self._tif_rgb is None:
-            self.log_panel.warn("请先加载影像")
+            self._guide_blocked_action("segment", "请先导入影像")
             return
         if not self.model_engine.is_loaded():
-            self.log_panel.warn("请先加载模型")
+            self._guide_blocked_action("segment", "模型未加载，请打开作物识别卡片的模型选择框加载模型")
             return
         model_path = str(getattr(self.state, "current_model_path", "") or "")
         if model_path:
@@ -7231,6 +7231,16 @@ class MainWindow(QMainWindow):
             return False
         return True
 
+    def _guide_blocked_action(self, blocked_task, blocker):
+        """Explain a blocked action and expose a one-click route to its remedy."""
+        guidance = build_task_guidance(blocked_task, blocker)
+        self.task_panel.show_task_guidance(
+            blocked_task, blocker, force=True
+        )
+        self.log_panel.warn(
+            f"{blocker}；请点击：{guidance.prompt.removeprefix('请点击：')}"
+        )
+
     def _on_plan(self):
         self._log_action(
             "plan.request",
@@ -7259,13 +7269,13 @@ class MainWindow(QMainWindow):
                 )
         mask_result = getattr(self.state, 'mask_result', None)
         if mask_result is None:
-            self.log_panel.warn("请先完成掩膜优化")
+            self._guide_blocked_action("plan", "请先完成掩膜优化")
             return
         catalog = getattr(self.state, "centerline_catalog", None) or getattr(
             self.state, "work_band_catalog", {}
         ) or {}
         if not catalog.get("items"):
-            self.log_panel.warn("请先完成’生成作业线’，再在’选择作业线’中勾选要采用的作业线。")
+            self._guide_blocked_action("plan", "请先生成作业线")
             return
         selected_ids = list(
             getattr(self.state, "selected_centerline_ids", None)
@@ -7273,14 +7283,14 @@ class MainWindow(QMainWindow):
             or []
         )
         if not selected_ids:
-            self.log_panel.warn("请先在’选择作业线’中至少勾选一条作业线。")
+            self._guide_blocked_action("plan", "请先选择作业线")
             return
         hp = self._effective_harvester_params(getattr(self.state, 'harvester_params', {}) or {})
         self.state.harvester_params = hp
         ep = getattr(self.state, 'entry_point', None)
         xp = getattr(self.state, 'exit_point', None)
         if not ep or not getattr(self.state, 'entry_point_locked', False):
-            self.log_panel.warn("请先设置并确认起点，再生成作业路线。")
+            self._guide_blocked_action("plan", "请先设置并确认起点")
             return
         if xp and not getattr(self.state, 'exit_point_locked', False):
             # Ignore stale auto-recommended end points restored from older

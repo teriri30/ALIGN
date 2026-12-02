@@ -57,6 +57,11 @@ class TaskGuidance:
 # Keep their mapping here so the guidance button still lands on the right card
 # when the wording says "设置并确认起点" instead of repeating the card title.
 _BLOCKER_TARGETS = {
+    "模型选择框": "segment",
+    "加载模型": "segment",
+    "割刀前置距离": "plan",
+    "收割机参数": "plan",
+    "GeoTIFF 地理坐标": "import_img",
     "导入影像": "import_img",
     "圈选田块": "draw_field",
     "完成作物识别": "segment",
