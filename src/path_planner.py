@@ -22,6 +22,7 @@ from config import (
     HARVESTER_PARAM_SOURCE_LABELS,
 )
 from footprint_planner import (
+    _resolve_rate_limit,
     assess_footprint_hard_constraints,
     compare_work_line_footprints,
     generate_work_lines,
@@ -568,12 +569,80 @@ def _line_outward_direction(
     return (float(vector[0] / norm), float(vector[1] / norm))
 
 
+def _contour_wall_boundary_limits(
+    endpoint_records: List[Dict],
+    direction: np.ndarray,
+    field_polygon: Optional[np.ndarray],
+    mpp: float,
+    clearance_m: float,
+) -> Dict[str, Optional[float]]:
+    """DECISION-016: 每侧共享田头墙不得越过「田界内可达位置 − 弧摆出余量」。
+
+    套圈连接弧在墙外还要沿主方向再摆出约一个最小转弯半径。若墙贴着田界
+    （例如影像在田头缺数据、田界被有效区域削出凹口），弧线就会探出田界。
+    这里对每条作业线端点沿主方向射出射线，求它与田界的交点，取该侧全部
+    端点中最紧的可达位置作为上限/下限，再扣除余量。端点不在田界内、或
+    田界不可用时返回 ``None``，调用方保持原有行为。
+    """
+    limits: Dict[str, Optional[float]] = {"low": None, "high": None}
+    if field_polygon is None or len(field_polygon) < 3:
+        return limits
+    try:
+        polygon = Polygon([tuple(map(float, point)) for point in field_polygon])
+        if not polygon.is_valid:
+            polygon = polygon.buffer(0)
+        if polygon.is_empty:
+            return limits
+    except Exception:  # noqa: BLE001 - 几何异常时保持原有墙构造语义
+        return limits
+
+    clearance_px = float(clearance_m) / max(float(mpp), 1e-9)
+
+    def _collect(geometry, sink):
+        if geometry is None or geometry.is_empty:
+            return
+        if geometry.geom_type == "Point":
+            sink.append((float(geometry.x), float(geometry.y)))
+        elif hasattr(geometry, "geoms"):
+            for part in geometry.geoms:
+                _collect(part, sink)
+        else:
+            sink.extend((float(x), float(y)) for x, y in geometry.coords)
+
+    for side, sign in (("low", -1.0), ("high", 1.0)):
+        best: Optional[float] = None
+        for record in endpoint_records:
+            endpoint = record["start"] if record["start_side"] == side else record["end"]
+            far = endpoint + direction * (sign * 1.0e6)
+            try:
+                ray = LineString([tuple(map(float, endpoint)), tuple(map(float, far))])
+                intersection = ray.intersection(polygon)
+            except Exception:  # noqa: BLE001
+                continue
+            coords: List[Tuple[float, float]] = []
+            _collect(intersection, coords)
+            if not coords:
+                continue
+            projections = [float(np.asarray(coord) @ direction) for coord in coords]
+            reach = max(projections) if side == "high" else min(projections)
+            limit = reach - sign * clearance_px
+            if best is None:
+                best = limit
+            elif side == "high":
+                best = min(best, limit)
+            else:
+                best = max(best, limit)
+        limits[side] = best
+    return limits
+
+
 def _build_contour_connector_anchors(
     oriented_lines: List[List[Tuple[float, float]]],
     main_angle: float,
     field_polygon: Optional[np.ndarray],
     mpp: float,
     config: Optional[Dict] = None,
+    min_turn_radius_m: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Tuple[float, float]]], Dict]:
     """DECISION-016: build the two shared headland walls for nested loops.
 
@@ -695,6 +764,51 @@ def _build_contour_connector_anchors(
     endpoint_extension_px = endpoint_extension_m / max(float(mpp), 1e-9)
     wall_projection["low"] -= endpoint_extension_px
     wall_projection["high"] += endpoint_extension_px
+
+    # DECISION-016: 自适应剪短。墙不得越过「田界内可达位置 − 弧摆出余量」，
+    # 否则套圈连接弧会探出田界（影像在田头缺数据时尤其明显）。墙也不能缩到
+    # 作物端点包络以内——作业线是作物证据，不得为迁就田界而缩短。
+    clearance_m = _finite_float(cfg.get("contour_wall_clearance_m"))
+    if clearance_m is None:
+        clearance_m = _finite_float(min_turn_radius_m)
+    if clearance_m is None:
+        clearance_m = _finite_float(cfg.get("min_turn_radius_m"))
+    if clearance_m is None:
+        clearance_m = 1.0
+    clearance_m = max(0.0, float(clearance_m))
+    boundary_limits = _contour_wall_boundary_limits(
+        endpoint_records, direction, field_polygon, mpp, clearance_m
+    )
+    diagnostics["wall_clearance_m"] = clearance_m
+    diagnostics["wall_boundary_limit_px"] = {
+        side: (None if value is None else float(value))
+        for side, value in boundary_limits.items()
+    }
+    clamped_sides = []
+    clearance_insufficient_sides = []
+    for side in ("low", "high"):
+        limit = boundary_limits.get(side)
+        if limit is None:
+            continue
+        envelope = (
+            float(min(low_projections)) if side == "low" else float(max(high_projections))
+        )
+        # 墙不得缩到作物端点包络以内——作业线是作物证据，不得为迁就田界而缩短。
+        # 端点已贴田界、无空间可收时保持原墙位置，由下游路径校验如实报告弧线越界。
+        if (side == "high" and limit < envelope) or (side == "low" and limit > envelope):
+            clearance_insufficient_sides.append(side)
+            continue
+        if side == "high" and wall_projection[side] > limit:
+            wall_projection[side] = float(limit)
+            clamped_sides.append(side)
+        elif side == "low" and wall_projection[side] < limit:
+            wall_projection[side] = float(limit)
+            clamped_sides.append(side)
+    diagnostics["wall_clamped_sides"] = clamped_sides
+    diagnostics["wall_clamped"] = bool(clamped_sides)
+    diagnostics["wall_clearance_insufficient_sides"] = clearance_insufficient_sides
+    diagnostics["wall_clearance_insufficient"] = bool(clearance_insufficient_sides)
+
     anchors = [
         {
             "start": (float(line[0][0]), float(line[0][1])),
@@ -3700,6 +3814,7 @@ def _connect_work_lines(
                 field_polygon,
                 mpp,
                 config=cfg,
+                min_turn_radius_m=min_turn_radius_m,
             )
         )
         if (
@@ -3725,6 +3840,7 @@ def _connect_work_lines(
                 field_polygon,
                 mpp,
                 config=retry_cfg,
+                min_turn_radius_m=min_turn_radius_m,
             )
             if retry_anchors:
                 contour_connector_anchors = retry_anchors
@@ -4623,6 +4739,7 @@ def validate_path(full_path: List[List[Tuple[float, float]]],
         segment_types=segment_types,
     )
     issues = []
+    warnings: List[str] = []
 
     profile = str(cfg.get("validation_profile", "field_trial"))
     profile_limits = {
@@ -4654,16 +4771,13 @@ def validate_path(full_path: List[List[Tuple[float, float]]],
         footprint_metric_policy = "report_only"
     min_geometric_coverage = float(cfg.get("min_geometric_coverage_pct", 90.0))
     max_outside = float(
-        profile_limits["outside_field"] if profile_limits
-        else cfg.get("max_track_outside_field_pct", 2.0)
+        _resolve_rate_limit(cfg, "max_track_outside_field_pct", profile_limits, "outside_field", 2.0)
     )
     max_outside_support = float(
-        profile_limits["outside_support"] if profile_limits
-        else cfg.get("max_track_outside_support_pct", 100.0)
+        _resolve_rate_limit(cfg, "max_track_outside_support_pct", profile_limits, "outside_support", 100.0)
     )
     max_uncertain = float(
-        profile_limits["uncertain"] if profile_limits
-        else cfg.get("max_track_uncertain_overlap_pct", 100.0)
+        _resolve_rate_limit(cfg, "max_track_uncertain_overlap_pct", profile_limits, "uncertain", 100.0)
     )
     max_forbidden = float(
         profile_limits["forbidden"] if profile_limits
@@ -4697,10 +4811,31 @@ def validate_path(full_path: List[List[Tuple[float, float]]],
             f"> {max_outside:.1f}%"
         )
     outside_support = footprint.get("track_outside_support_pct")
-    if outside_support is not None and outside_support > max_outside_support:
-        issues.append(
-            f"履带离开语义支撑区 {outside_support:.1f}% "
+    outside_support_work = footprint.get("track_outside_support_work_pct")
+    outside_support_turn = footprint.get("track_outside_support_turn_pct")
+    # DECISION-084：门禁只看作业段；田头转弯段离开语义支撑区是套圈的正常现象，
+    # 只作提示，不让整条路线变成不合格。旧足迹没有分列指标时退回全段口径。
+    # DECISION-087：语义支撑区默认整体降为参考值——支撑区不含行间裸土，而履带
+    # 本来就该走行间，用它当门禁会惩罚正确行为；需要旧门禁时显式设 hard_gate。
+    support_policy = str(
+        cfg.get("track_outside_support_policy", "report_only")
+    ).strip().lower()
+    if support_policy not in {"report_only", "hard_gate"}:
+        support_policy = "report_only"
+    gate_support = outside_support_work if outside_support_work is not None else outside_support
+    if gate_support is not None and gate_support > max_outside_support:
+        support_message = (
+            f"履带离开语义支撑区（作业段） {gate_support:.1f}% "
             f"> {max_outside_support:.1f}%"
+        )
+        if support_policy == "hard_gate":
+            issues.append(support_message)
+        else:
+            warnings.append(f"{support_message}（参考值，不影响合格判定）")
+    if outside_support_turn is not None and outside_support_turn > max_outside_support:
+        warnings.append(
+            f"田头转弯段离开语义支撑区 {outside_support_turn:.1f}% "
+            f"> {max_outside_support:.1f}%（仅提示，不影响合格判定）"
         )
     uncertain_overlap = footprint.get("track_uncertain_overlap_pct")
     if uncertain_overlap is not None and uncertain_overlap > max_uncertain:
@@ -4748,9 +4883,11 @@ def validate_path(full_path: List[List[Tuple[float, float]]],
         "entry_exit_length_m": float(entry_exit_length_m),
         "crossing_count": int(crossing_count),
         "issues": issues,
+        "warnings": warnings,
         "validation_profile": profile,
         "track_core_overlap_policy": core_overlap_policy,
         "footprint_metric_policy": footprint_metric_policy,
+        "track_outside_support_policy": support_policy,
         "validation_limits_pct": {
             "track_outside_field": max_outside,
             "track_outside_support": max_outside_support,
@@ -4957,8 +5094,8 @@ def auto_validate_path(full_path: List[List[Tuple[float, float]]],
     )
     description = (
         f"履带核心重叠(仅报告)={metrics['track_core_overlap_pct']:.1f}%, "
-        f"全田作物预计碾压={metrics['rolling_canopy_pct']:.1f}%, "
-        f"作物核心碾压={metrics['rolling_core_pct']:.1f}%, "
+        f"理论参考·全田作物预计碾压={metrics['rolling_canopy_pct']:.1f}%, "
+        f"理论参考·作物核心碾压={metrics['rolling_core_pct']:.1f}%, "
         f"作物掩膜几何覆盖={metrics['crop_mask_geometric_coverage_pct']:.1f}%, "
         f"越界={metrics['track_outside_field_pct']:.1f}%"
     )
@@ -5674,6 +5811,156 @@ def validate_machine_compatibility_geometry(
     return diagnostics
 
 
+def assess_machine_envelope_outside_field(
+    compat_points: List[Dict],
+    *,
+    field_polygon: Optional[np.ndarray],
+    meters_per_pixel: Optional[float],
+    harvester: Optional[Dict] = None,
+    tolerance_m: float = 0.05,
+) -> Dict:
+    """Report-only: report export segments whose track/cutter envelope leaves the field.
+
+    DECISION-081：导出坐标上补算履带/割台出界，只提醒、不拦截导出。
+    用户 2026-12-05 裁定：导出把转弯压缩成直弦后，规划阶段的履带/割台出界统计已不再
+    对应实际导出文件，必须在导出坐标上补算；但结果只提醒、不拦截导出，由用户决定是否
+    接受。因此本函数永远不抛异常，只返回统计与位置，供导出清单与画布标注使用。
+
+    ``meters_per_pixel`` 或 ``harvester`` 缺失时返回 ``checked=False`` 并写明原因，
+    不得把“没算”当成“没有出界”。
+    """
+    report: Dict = {
+        "checked": False,
+        "policy": "report_only",
+        "reason": None,
+        "segment_count": 0,
+        "violation_count": 0,
+        "violations": [],
+        "track_outside_field": False,
+        "cutter_outside_field": False,
+        "outside_area_m2": 0.0,
+    }
+    if field_polygon is None:
+        report["reason"] = "field_boundary_missing"
+        return report
+    try:
+        mpp = float(meters_per_pixel) if meters_per_pixel is not None else None
+    except (TypeError, ValueError):
+        mpp = None
+    if mpp is None or not math.isfinite(mpp) or mpp <= 0:
+        report["reason"] = "metric_scale_missing"
+        return report
+    params = dict(harvester or {})
+    try:
+        track_width_m = float(params.get("track_width_m", 0.0))
+        track_gauge_m = float(params.get("track_gauge_m", 0.0))
+        cutter_width_m = float(params.get("cutter_width_m", 0.0))
+        cutter_forward_m = float(params.get("cutter_forward_offset_m", 0.0))
+    except (TypeError, ValueError):
+        report["reason"] = "harvester_parameters_invalid"
+        return report
+    if track_width_m <= 0 or track_gauge_m <= 0:
+        report["reason"] = "harvester_parameters_missing"
+        return report
+
+    try:
+        field = Polygon([
+            (float(point[0]), float(point[1]))
+            for point in np.asarray(field_polygon, dtype=np.float64)
+        ])
+    except (TypeError, ValueError, IndexError):
+        report["reason"] = "field_boundary_invalid_ring"
+        return report
+    if field.is_empty or not field.is_valid:
+        report["reason"] = "field_boundary_self_intersecting"
+        return report
+
+    points = []
+    for record in list(compat_points or []):
+        try:
+            x, y = float(record["pixel_x"]), float(record["pixel_y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        points.append((x, y))
+    report["segment_count"] = max(0, len(points) - 1)
+    if len(points) < 2:
+        report["checked"] = True
+        return report
+
+    half_track_px = (track_width_m / 2.0) / mpp
+    gauge_half_px = (track_gauge_m / 2.0) / mpp
+    half_cutter_px = (cutter_width_m / 2.0) / mpp if cutter_width_m > 0 else 0.0
+    cutter_forward_px = cutter_forward_m / mpp
+    tolerance_px2 = (max(0.0, float(tolerance_m)) / mpp) ** 2
+
+    def _strip(start, end, half_width, lateral=0.0, forward=0.0):
+        (x0, y0), (x1, y1) = start, end
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            return None
+        ux, uy = dx / length, dy / length
+        nx, ny = -uy, ux
+        ax = x0 + nx * lateral + ux * forward
+        ay = y0 + ny * lateral + uy * forward
+        bx = x1 + nx * lateral + ux * forward
+        by = y1 + ny * lateral + uy * forward
+        return Polygon([
+            (ax + nx * half_width, ay + ny * half_width),
+            (bx + nx * half_width, by + ny * half_width),
+            (bx - nx * half_width, by - ny * half_width),
+            (ax - nx * half_width, ay - ny * half_width),
+        ])
+
+    total_area_m2 = 0.0
+    violations = []
+    for index in range(len(points) - 1):
+        start, end = points[index], points[index + 1]
+        parts = []
+        if half_track_px > 0:
+            parts.append(("track_left", _strip(start, end, half_track_px, lateral=gauge_half_px)))
+            parts.append(("track_right", _strip(start, end, half_track_px, lateral=-gauge_half_px)))
+        if half_cutter_px > 0 and cutter_forward_px > 0:
+            parts.append(("cutter", _strip(start, end, half_cutter_px, forward=cutter_forward_px)))
+        for part_name, strip in parts:
+            if strip is None or strip.is_empty:
+                continue
+            try:
+                outside = strip.difference(field)
+            except Exception:
+                continue
+            outside_area_px2 = float(getattr(outside, "area", 0.0) or 0.0)
+            if outside_area_px2 <= tolerance_px2:
+                continue
+            area_m2 = outside_area_px2 * mpp * mpp
+            total_area_m2 += area_m2
+            violations.append({
+                "segment": f"{index}->{index + 1}",
+                "part": part_name,
+                "outside_area_m2": round(area_m2, 4),
+                "point": [
+                    round((start[0] + end[0]) / 2.0, 2),
+                    round((start[1] + end[1]) / 2.0, 2),
+                ],
+            })
+
+    report.update({
+        "checked": True,
+        "reason": None,
+        "meters_per_pixel": mpp,
+        "violation_count": len(violations),
+        "violation_total": len(violations),
+        # 导出清单只保留前 50 处，完整计数在 violation_total，避免清单膨胀。
+        "violations": violations[:50],
+        "track_outside_field": any(v["part"].startswith("track") for v in violations),
+        "cutter_outside_field": any(v["part"] == "cutter" for v in violations),
+        "outside_area_m2": round(total_area_m2, 4),
+    })
+    return report
+
+
 def export_machine_compatibility_path(
     geo_points: List[Dict],
     output_path: str,
@@ -5682,6 +5969,8 @@ def export_machine_compatibility_path(
     field_polygon: Optional[np.ndarray] = None,
     forbidden_regions: Optional[List[List[Tuple[float, float]]]] = None,
     boundary_policy: str = "raise",
+    meters_per_pixel: Optional[float] = None,
+    harvester: Optional[Dict] = None,
 ) -> Tuple[List[Dict], Dict]:
     """Export straight-turn terminal PATH files, max 50 points each.
 
@@ -5705,6 +5994,13 @@ def export_machine_compatibility_path(
         boundary_policy=boundary_policy,
     )
     diagnostics["geometry"] = geometry_diagnostics
+    # 用户 2026-12-05 裁定：导出压缩后的直弦必须补算履带/割台出界，但只提醒不拦截。
+    diagnostics["machine_envelope"] = assess_machine_envelope_outside_field(
+        compat_points,
+        field_polygon=field_polygon,
+        meters_per_pixel=meters_per_pixel,
+        harvester=harvester,
+    )
     cfg = Config()
     max_points = MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE
     chunks = [
@@ -5712,7 +6008,7 @@ def export_machine_compatibility_path(
         for index in range(0, len(compat_points), max_points)
     ]
     if not chunks:
-        raise ValueError("鍐滄満鍏煎璺緞娌℃湁鍙鍑虹偣")
+        raise ValueError("农机兼容路径没有可导出点")
     output_paths = _machine_compatibility_output_paths(output_path, len(chunks))
     for path, chunk in zip(output_paths, chunks):
         _write_machine_compatibility_file(path, chunk, cfg)
@@ -10340,10 +10636,10 @@ def plan_path(wide_bands: List[Dict],
 
     description = (
         f"履带核心重叠 {validation['track_core_overlap_pct']:.1f}%, "
-        f"全田作物预计碾压 {validation['rolling_canopy_pct']:.1f}%, "
-        f"主体碾压 {validation['rolling_body_pct']:.1f}%, "
-        f"田头碾压 {float(validation.get('rolling_headland_pct') or 0.0):.1f}%, "
-        f"作物核心碾压 {validation['rolling_core_pct']:.1f}%, "
+        f"理论参考·全田作物预计碾压 {validation['rolling_canopy_pct']:.1f}%, "
+        f"理论参考·主体碾压 {validation['rolling_body_pct']:.1f}%, "
+        f"理论参考·田头碾压 {float(validation.get('rolling_headland_pct') or 0.0):.1f}%, "
+        f"理论参考·作物核心碾压 {validation['rolling_core_pct']:.1f}%, "
         f"规划目标几何覆盖 {validation['planned_target_geometric_coverage_pct']:.1f}%, "
         f"作物掩膜几何覆盖 {validation['crop_mask_geometric_coverage_pct']:.1f}%, "
         f"原始识别掩膜几何覆盖 {validation['detected_mask_geometric_coverage_pct']:.1f}%, "

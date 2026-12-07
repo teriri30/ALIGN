@@ -26,6 +26,8 @@ METRIC_TRANSLATIONS = {
     "track_forbidden_overlap_pct": "履带进入禁行区",
     "track_core_overlap_pct": "履带碾压作物核心区",
     "track_outside_support_pct": "履带在无作物支撑区",
+    "track_outside_support_work_pct": "作业段履带在无作物支撑区",
+    "track_outside_support_turn_pct": "田头转弯段履带在无作物支撑区",
     "track_uncertain_overlap_pct": "履带在不确定区域",
     "planned_target_geometric_coverage_pct": "割刀覆盖率",
     "rolling_canopy_pct": "预计碾压率",
@@ -1246,21 +1248,30 @@ def validate_footprints(
     uncertain = None
     if uncertain_mask is not None:
         candidate = (np.asarray(uncertain_mask, dtype=np.uint8) > 0).astype(np.uint8) * 255
-        if candidate.shape[:2] == raw.shape[:2]:
-            uncertain = cv2.resize(
-                candidate,
-                (body.shape[1], body.shape[0]),
-                interpolation=cv2.INTER_NEAREST,
+        if candidate.shape[:2] != raw.shape[:2]:
+            # DECISION-081：传入了但尺寸对不上时必须显式失败，不能静默当成“没有该区域”，
+            # 否则下游的越界/重叠门禁会在毫无提示的情况下失效。
+            raise ValueError(
+                f"不确定区域掩膜尺寸 {candidate.shape[:2]} 与规划栅格 {raw.shape[:2]} 不一致"
             )
+        uncertain = cv2.resize(
+            candidate,
+            (body.shape[1], body.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        )
     forbidden = None
     if forbidden_mask is not None:
         candidate = (np.asarray(forbidden_mask, dtype=np.uint8) > 0).astype(np.uint8) * 255
-        if candidate.shape[:2] == raw.shape[:2]:
-            forbidden = cv2.resize(
-                candidate,
-                (body.shape[1], body.shape[0]),
-                interpolation=cv2.INTER_NEAREST,
+        if candidate.shape[:2] != raw.shape[:2]:
+            # 同上：尺寸不符的禁行掩膜以前会被静默丢弃，等于禁行门禁被关掉。
+            raise ValueError(
+                f"禁行区掩膜尺寸 {candidate.shape[:2]} 与规划栅格 {raw.shape[:2]} 不一致"
             )
+        forbidden = cv2.resize(
+            candidate,
+            (body.shape[1], body.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        )
     work_mpp = mpp / scale
     erosion_m = float(cfg.get("crop_core_erosion_m", 0.10))
     erosion_px = max(1, int(round(erosion_m / work_mpp)))
@@ -1327,6 +1338,33 @@ def validate_footprints(
     uncertain_track = (
         int(np.count_nonzero((track_swept > 0) & (uncertain > 0)))
         if uncertain is not None
+        else None
+    )
+    # DECISION-084：语义支撑区按段类型分列。套圈时机器本来就要在田头土路上
+    # 转弯，把田头转弯段算进「离开语义支撑区」会把正常作业判成不合格；
+    # 作业段保留门禁，转弯段只作提示。
+    work_swept = np.zeros_like(track_swept)
+    turn_swept_all = np.zeros_like(track_swept)
+    for segment_index, segment_sweep in enumerate(segment_track_sweeps):
+        segment_type = (
+            str(segment_types[segment_index])
+            if segment_types and segment_index < len(segment_types)
+            else ("work" if segment_index % 2 == 0 else "turn")
+        )
+        if segment_type.startswith("turn"):
+            turn_swept_all = cv2.bitwise_or(turn_swept_all, segment_sweep)
+        else:
+            work_swept = cv2.bitwise_or(work_swept, segment_sweep)
+    work_swept_count = int(np.count_nonzero(work_swept))
+    turn_swept_count = int(np.count_nonzero(turn_swept_all))
+    work_outside_support = (
+        int(np.count_nonzero((work_swept > 0) & (semantic_support == 0)))
+        if semantic_support is not None
+        else None
+    )
+    turn_outside_support = (
+        int(np.count_nonzero((turn_swept_all > 0) & (semantic_support == 0)))
+        if semantic_support is not None
         else None
     )
     forbidden_track = (
@@ -1474,6 +1512,16 @@ def validate_footprints(
             if outside_support is not None
             else None
         ),
+        "track_outside_support_work_pct": (
+            work_outside_support / work_swept_count * 100.0
+            if work_outside_support is not None and work_swept_count > 0
+            else None
+        ),
+        "track_outside_support_turn_pct": (
+            turn_outside_support / turn_swept_count * 100.0
+            if turn_outside_support is not None and turn_swept_count > 0
+            else None
+        ),
         "track_uncertain_overlap_pct": (
             uncertain_track / track_area * 100.0
             if uncertain_track is not None
@@ -1521,6 +1569,22 @@ def validate_footprints(
     return result
 
 
+def _resolve_rate_limit(cfg, config_key, profile_limits, profile_key, fallback):
+    """DECISION-085：研究/田间试验档位下，显式配置值优先于档位默认值。
+
+    历史行为是档位硬编码直接覆盖配置（`field_trial` 把用户配置的
+    `max_track_outside_field_pct=2.0` 压成 1.0），配置项因此形同虚设。
+    `machine_candidate` 是机器执行档位，阈值仍由档位固定，不接受放宽。
+    """
+    if profile_limits is not None and str(cfg.get("validation_profile", "")) == "machine_candidate":
+        return profile_limits[profile_key]
+    if cfg.get(config_key) is not None:
+        return cfg[config_key]
+    if profile_limits is not None:
+        return profile_limits[profile_key]
+    return fallback
+
+
 def assess_footprint_hard_constraints(
     footprint: Dict, config: Optional[Dict] = None, *, crossing_count: int = 0,
     require_optional_layers: bool = False,
@@ -1555,6 +1619,14 @@ def assess_footprint_hard_constraints(
     ).strip().lower()
     if metric_policy not in {"report_only", "hard_gate"}:
         metric_policy = "report_only"
+    # DECISION-087：语义支撑区默认只作参考值，不参与合格判定。
+    # 支撑区 = 作物 ∪ 田头 ∪ 不确定残差，不含行间裸土；履带本来就该走行间，
+    # 用它当门禁会惩罚正确行为。需要旧门禁时显式设 hard_gate。
+    support_policy = str(
+        cfg.get("track_outside_support_policy", "report_only")
+    ).strip().lower()
+    if support_policy not in {"report_only", "hard_gate"}:
+        support_policy = "report_only"
     profile_limits = {
         "field_trial": {
             "outside_field": 1.0, "outside_support": 5.0,
@@ -1570,17 +1642,14 @@ def assess_footprint_hard_constraints(
     limits = {
         "track_core_overlap_pct": cfg.get("max_track_core_overlap_pct", 8.0),
         "planned_target_geometric_coverage_pct": cfg.get("min_geometric_coverage_pct", 90.0),
-        "track_outside_field_pct": (
-            profile_limits["outside_field"] if profile_limits
-            else cfg.get("max_track_outside_field_pct", 2.0)
+        "track_outside_field_pct": _resolve_rate_limit(
+            cfg, "max_track_outside_field_pct", profile_limits, "outside_field", 2.0
         ),
-        "track_outside_support_pct": (
-            profile_limits["outside_support"] if profile_limits
-            else cfg.get("max_track_outside_support_pct", 100.0)
+        "track_outside_support_pct": _resolve_rate_limit(
+            cfg, "max_track_outside_support_pct", profile_limits, "outside_support", 100.0
         ),
-        "track_uncertain_overlap_pct": (
-            profile_limits["uncertain"] if profile_limits
-            else cfg.get("max_track_uncertain_overlap_pct", 100.0)
+        "track_uncertain_overlap_pct": _resolve_rate_limit(
+            cfg, "max_track_uncertain_overlap_pct", profile_limits, "uncertain", 100.0
         ),
         "track_forbidden_overlap_pct": (
             profile_limits["forbidden"] if profile_limits
@@ -1693,8 +1762,8 @@ def assess_footprint_hard_constraints(
                 issue_severity
             )
     for name in (
-        "track_outside_field_pct", "track_outside_support_pct",
-        "track_uncertain_overlap_pct", "track_forbidden_overlap_pct",
+        "track_outside_field_pct", "track_uncertain_overlap_pct",
+        "track_forbidden_overlap_pct",
     ):
         if name == "track_forbidden_overlap_pct":
             severity = "error"
@@ -1705,6 +1774,56 @@ def assess_footprint_hard_constraints(
         else:
             severity = "warning"
         add_exceeded(name, severity)
+
+    # DECISION-084：语义支撑区门禁只统计作业段。套圈时机器本来就要在田头
+    # 土路上转弯，把田头转弯段算进去会把正常作业判成不合格；转弯段只作提示。
+    # 没有作业段（例如整条路径都是转弯）时退回全段口径，保持失败关闭。
+    if "track_outside_support_pct" in required:
+        try:
+            support_limit = float(limits["track_outside_support_pct"])
+        except (KeyError, TypeError, ValueError):
+            support_limit = float("nan")
+        try:
+            work_support = float(metrics.get("track_outside_support_work_pct"))
+        except (TypeError, ValueError):
+            work_support = float("nan")
+        gate_support = (
+            work_support if np.isfinite(work_support)
+            else values.get("track_outside_support_pct")
+        )
+        support_severity = (
+            "error"
+            if (support_policy == "hard_gate" and not manual_edit_mode)
+            else "warning"
+        )
+        gate_metric_name = (
+            "track_outside_support_work_pct" if np.isfinite(work_support)
+            else "track_outside_support_pct"
+        )
+        if (
+            gate_support is not None
+            and np.isfinite(support_limit)
+            and gate_support > support_limit
+        ):
+            if support_severity == "error":
+                reasons.append("validation_gate_exceeded:track_outside_support_pct")
+            add_issue(
+                f"{gate_metric_name}={gate_support:.6g} exceeds limit={support_limit:.6g}",
+                support_severity,
+            )
+        try:
+            turn_support = float(metrics.get("track_outside_support_turn_pct"))
+        except (TypeError, ValueError):
+            turn_support = float("nan")
+        if (
+            np.isfinite(turn_support)
+            and np.isfinite(support_limit)
+            and turn_support > support_limit
+        ):
+            add_issue(
+                f"track_outside_support_turn_pct={turn_support:.6g} exceeds limit={support_limit:.6g}",
+                "warning",
+            )
 
     if profile == "machine_candidate":
         for name, limit in (("machine_outside_field_pct", 0.0), ("machine_forbidden_overlap_pct", 0.0)):
@@ -1732,6 +1851,7 @@ def assess_footprint_hard_constraints(
         "validation_profile": profile,
         "track_core_overlap_policy": core_overlap_policy,
         "footprint_metric_policy": metric_policy,
+        "track_outside_support_policy": support_policy,
         "validation_limits_pct": {
             **limits,
             "machine_outside_field": 0.0 if profile == "machine_candidate" else None,

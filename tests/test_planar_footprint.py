@@ -375,3 +375,117 @@ class _State:
 
 def _metric_context():
     return {"geo": _Geo(), "state": _State()}
+
+
+def test_support_metric_is_report_only_by_default():
+    """DECISION-087：语义支撑区默认只作参考值，超限也不影响合格判定。"""
+    from footprint_planner import assess_footprint_hard_constraints
+
+    result = assess_footprint_hard_constraints(
+        {
+            "valid": True,
+            "track_core_overlap_pct": 0.0,
+            "planned_target_geometric_coverage_pct": 100.0,
+            "track_outside_field_pct": 0.0,
+            "track_outside_support_pct": 50.0,
+            "track_outside_support_work_pct": 53.4,
+            "track_outside_support_turn_pct": 37.8,
+        },
+        {"validation_profile": "field_trial", "planning_support_mask": object()},
+    )
+
+    assert result["track_outside_support_policy"] == "report_only"
+    assert result["valid"] is True
+    assert not [i for i in result["issues"] if i["severity"] == "error"]
+    assert any(
+        "track_outside_support_work_pct" in issue["raw"] and issue["severity"] == "warning"
+        for issue in result["issues"]
+    )
+
+
+def test_support_gate_only_counts_work_segments_when_hard_gate_enabled():
+    """DECISION-084 + 087：显式 hard_gate 时门禁只看作业段，田头转弯段只作提示。"""
+    from footprint_planner import assess_footprint_hard_constraints
+
+    config = {
+        "validation_profile": "field_trial",
+        "planning_support_mask": object(),
+        "track_outside_support_policy": "hard_gate",
+    }
+    base = {
+        "valid": True,
+        "track_core_overlap_pct": 0.0,
+        "planned_target_geometric_coverage_pct": 100.0,
+        "track_outside_field_pct": 0.0,
+        "track_outside_support_pct": 50.0,
+        "track_outside_support_work_pct": 1.0,
+        "track_outside_support_turn_pct": 50.0,
+    }
+
+    turn_only = assess_footprint_hard_constraints(base, config)
+    assert turn_only["valid"] is True
+    assert not [i for i in turn_only["issues"] if i["severity"] == "error"]
+    assert any(
+        "track_outside_support_turn_pct" in issue["raw"] and issue["severity"] == "warning"
+        for issue in turn_only["issues"]
+    )
+
+    work_bad = assess_footprint_hard_constraints(
+        dict(base, track_outside_support_work_pct=20.0), config
+    )
+    assert work_bad["valid"] is False
+    assert "validation_gate_exceeded:track_outside_support_pct" in work_bad["hard_reasons"]
+    assert any(
+        "track_outside_support_work_pct" in issue["raw"] and issue["severity"] == "error"
+        for issue in work_bad["issues"]
+    )
+
+
+def test_support_gate_falls_back_when_no_work_segment_metric():
+    """没有作业段分列指标时退回全段口径（hard_gate 下保持失败关闭）。"""
+    from footprint_planner import assess_footprint_hard_constraints
+
+    result = assess_footprint_hard_constraints(
+        {
+            "valid": True,
+            "track_core_overlap_pct": 0.0,
+            "planned_target_geometric_coverage_pct": 100.0,
+            "track_outside_field_pct": 0.0,
+            "track_outside_support_pct": 51.4,
+        },
+        {
+            "validation_profile": "field_trial",
+            "planning_support_mask": object(),
+            "track_outside_support_policy": "hard_gate",
+        },
+    )
+
+    assert result["valid"] is False
+    assert any("track_outside_support_pct" in issue["raw"] for issue in result["issues"])
+
+
+def test_explicit_config_limit_overrides_research_profile_defaults():
+    """DECISION-085：研究/田间试验档位下显式配置优先；机器档位仍由档位固定。"""
+    from footprint_planner import assess_footprint_hard_constraints
+
+    metrics = {
+        "valid": True,
+        "track_core_overlap_pct": 0.0,
+        "planned_target_geometric_coverage_pct": 100.0,
+        "track_outside_field_pct": 1.3,
+    }
+
+    strict = assess_footprint_hard_constraints(metrics, {"validation_profile": "field_trial"})
+    assert strict["validation_limits_pct"]["track_outside_field_pct"] == 1.0
+    assert strict["valid"] is False
+
+    relaxed = assess_footprint_hard_constraints(
+        metrics, {"validation_profile": "field_trial", "max_track_outside_field_pct": 2.0}
+    )
+    assert relaxed["validation_limits_pct"]["track_outside_field_pct"] == 2.0
+    assert relaxed["valid"] is True
+
+    machine = assess_footprint_hard_constraints(
+        metrics, {"validation_profile": "machine_candidate", "max_track_outside_field_pct": 2.0}
+    )
+    assert machine["validation_limits_pct"]["track_outside_field_pct"] == 0.5

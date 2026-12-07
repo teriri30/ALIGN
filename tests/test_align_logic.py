@@ -2453,7 +2453,40 @@ def test_validate_footprints_keeps_field_support_uncertain_and_forbidden_separat
     assert metrics["forbidden_mask_present"] is True
 
 
-def test_field_trial_profile_turns_support_metric_into_a_hard_constraint():
+def test_validate_footprints_rejects_a_mismatched_forbidden_mask():
+    """DECISION-081：尺寸对不上的禁行掩膜必须显式报错，不能静默当成“没有禁行区”。"""
+    from footprint_planner import validate_footprints
+
+    class State:
+        field_boundary = [(0, 0), (119, 0), (119, 79), (0, 79)]
+        mask_offset_x = 0
+        mask_offset_y = 0
+
+    body = np.zeros((80, 120), dtype=np.uint8)
+    body[35:45, 50:90] = 255
+    wrong_shape = np.zeros((40, 60), dtype=np.uint8)
+    wrong_shape[:, 20:30] = 255
+    path = [[(60.0, 10.0), (60.0, 70.0)]]
+
+    with pytest.raises(ValueError):
+        validate_footprints(
+            path,
+            body,
+            state=State(),
+            geo=_FixedMetricGeo(),
+            harvester={
+                "cutter_width_m": 0.04, "cutter_forward_offset_m": 0.04,
+                "track_width_m": 0.04,
+                "track_gauge_m": 0.0, "wheelbase_m": 0.04,
+                "track_length_m": 0.04, "turn_radius_m": 0.04,
+            },
+            forbidden_mask=wrong_shape,
+            segment_types=["turn"],
+        )
+
+
+def test_support_metric_is_a_report_value_unless_hard_gate_is_requested():
+    """DECISION-087：语义支撑区默认只作参考值；显式 hard_gate 才恢复门禁。"""
     from path_planner import validate_path
 
     class Geo:
@@ -2491,7 +2524,26 @@ def test_field_trial_profile_turns_support_metric_into_a_hard_constraint():
 
     assert result["validation_profile"] == "field_trial"
     assert result["validation_limits_pct"]["track_outside_support"] == 5.0
-    assert any("离开语义支撑区" in issue for issue in result["issues"])
+    assert result["track_outside_support_policy"] == "report_only"
+    # 默认只提示，不参与合格判定（支撑区不含行间裸土，履带本来就该走行间）。
+    assert not any("离开语义支撑区" in issue for issue in result["issues"])
+    assert any("离开语义支撑区" in warning for warning in result["warnings"])
+    assert result["valid"] is True
+
+    gated = validate_path(
+        path, body, 0.0, geo=Geo(), state=State(), segment_types=["turn"],
+        config={
+            "validation_profile": "field_trial",
+            "planning_support_mask": support,
+            "track_outside_support_policy": "hard_gate",
+            "max_track_core_overlap_pct": 100.0,
+            "min_geometric_coverage_pct": 0.0,
+            "max_track_outside_field_pct": 100.0,
+        },
+    )
+    assert gated["track_outside_support_policy"] == "hard_gate"
+    assert any("离开语义支撑区" in issue for issue in gated["issues"])
+    assert gated["valid"] is False
 
 
 def test_field_trial_preflight_can_explicitly_confirm_no_forbidden_area(monkeypatch):
