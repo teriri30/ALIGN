@@ -155,7 +155,14 @@ def _path_config_snapshot(overrides: dict | None) -> dict:
     config = Config().section("path_planning")
     config.update(dict(overrides or {}))
     config.setdefault("headland_damage_weight", 1.0)
-    config.setdefault("footprint_metric_policy", "report_only")
+    # DECISION-011/013: GUI field-trial contract is explicit and cannot be
+    # overridden by stale config.json values or caller runtime values.
+    config.update({
+        "work_line_mode": "band_centerline_with_footprint_validation",
+        "validation_profile": "field_trial",
+        "footprint_metric_policy": "report_only",
+        "service_point_mode": "reference_only",
+    })
     return config
 
 
@@ -163,15 +170,32 @@ def _path_config_snapshot(overrides: dict | None) -> dict:
 # 命令上下文：tif + cfg + geo + state（自缓存恢复）
 # ---------------------------------------------------------------------------
 
+def _ensure_config_loaded():
+    """命令层必须加载用户配置（DECISION-018；界面 MW:113 同款）。
+
+    Config 是单例，只有显式 load() 才会读盘；不加载就等于全程跑代码默认值，
+    与界面口径分叉，导出清单里的 config 也会是空的。加载失败必须显式失败。
+    """
+    from config import Config
+
+    cfg = Config()
+    if not getattr(cfg, "_loaded", False):
+        _gate(
+            bool(cfg.load()),
+            "配置文件加载失败：无法读取用户配置（ALIGN_CONFIG_PATH 或用户配置目录），"
+            "不能按代码默认值静默运行；请检查配置文件后重试",
+            missing=["配置"],
+        )
+    return cfg
+
+
 class Ctx:
     """单命令上下文。restore=True 时从项目缓存恢复 AppState（缓存即断点）。"""
 
     def __init__(self, tif: str, restore: bool = True):
         self.tif = str(Path(tif).expanduser().resolve())
         _gate(os.path.isfile(self.tif), f"找不到影像文件：{self.tif}", missing=["影像文件"])
-        from config import Config
-
-        self.cfg = Config()
+        self.cfg = _ensure_config_loaded()
         self.saved = {}
         self.meta = {}
         self.geo = None
@@ -184,6 +208,12 @@ class Ctx:
 
         self.state = AppState()
         self._read_header()
+        self.geo_error = ""
+        # 镜像界面 MW:2075-2076：加载即记录源文件身份，导出时才能判断"加载后是否被改动"。
+        # 缺失时冷启动会让导出校验拿 {} 与文件身份比较，误报"文件已变化"。
+        from cache import source_identity as _source_identity
+
+        self.state.safe_update(source_identity=_source_identity(self.tif))
         if restore:
             self._restore()
         self._state_sig = self._state_file_sig()
@@ -211,7 +241,6 @@ class Ctx:
         return max(1, round(self.full_w * keep)), max(1, round(self.full_h * keep))
 
     def _build_geo(self):
-        from pyproj import Transformer
         from geo import GeoUtils
 
         geo = GeoUtils()
@@ -219,11 +248,31 @@ class Ctx:
         affine = _display_affine(
             self._source_transform, self.full_w, self.full_h, self.disp_w, self.disp_h
         )
-        geo.set_affine(
-            affine,
-            Transformer.from_crs(self.crs, "EPSG:4326", always_xy=True),
-            source_crs=self.crs,
+        # DECISION-082 / 镜像界面 TifLoadWorker：无 CRS / 无有效仿射时不建 transformer，只记原因，
+        # 让 load-image 的「缺少投影信息」门禁给出干净结论，而不是抛 pyproj 堆栈。
+        transformer = None
+        self.geo_error = ""
+        determinant = float(
+            self._source_transform.a * self._source_transform.e
+            - self._source_transform.b * self._source_transform.d
         )
+        has_valid_affine = (
+            not bool(self._source_transform.is_identity) and abs(determinant) > 1e-18
+        )
+        if not self.crs:
+            self.geo_error = "GeoTIFF has no CRS"
+        elif not has_valid_affine:
+            self.geo_error = "GeoTIFF has a CRS but no valid affine geotransform"
+        else:
+            try:
+                from pyproj import Transformer
+
+                transformer = Transformer.from_crs(
+                    self.crs, "EPSG:4326", always_xy=True
+                )
+            except Exception as exc:
+                self.geo_error = f"CRS transformation unavailable: {exc}"
+        geo.set_affine(affine, transformer, source_crs=self.crs)
         return geo
 
     def _restore(self) -> None:
@@ -241,6 +290,118 @@ class Ctx:
             full_width=self.full_w,
             full_height=self.full_h,
         )
+        self._verify_cached_stages(strict=False)
+
+    def _verify_cached_stages(self, strict: bool = False, require_path: bool = True) -> dict:
+        """DECISION-002/007: validate restored evidence before plan/export use."""
+        import cache as cache_mod
+        from inference import INFERENCE_PIPELINE_VERSION, build_inference_config
+        from path_planner import PATH_PLANNING_VERSION
+        from provenance import ProvenanceError, file_sha256, verify_stage_record
+        from row_geometry import MASK_REGULARIZATION_VERSION
+
+        report = {"inference": False, "mask": False, "path": False}
+        saved = self.saved or {}
+        inference = dict(getattr(self.state, "inference_provenance", {}) or {})
+        mask_record = dict(getattr(self.state, "mask_provenance", {}) or {})
+        path_record = dict(getattr(self.state, "path_provenance", {}) or {})
+        raw = processed = None
+        try:
+            raw, _ox, _oy = cache_mod.load_mask(self.tif, suffix="")
+            if raw is None or not inference:
+                raise ProvenanceError("缺少识别掩膜或识别阶段溯源记录")
+            inputs = dict(inference.get("inputs") or {})
+            current_identity = cache_mod.source_identity(self.tif)
+            inputs["source_sha256"] = str(current_identity.get("sha256") or getattr(self.state, "source_sha256", "") or "")
+            model_path = str(getattr(self.state, "current_model_path", "") or "")
+            recorded_model_sha = str(inputs.get("model_sha256", "") or "")
+            if model_path and os.path.isfile(model_path):
+                inputs["model_sha256"] = file_sha256(model_path)
+            elif recorded_model_sha:
+                inputs["model_sha256"] = recorded_model_sha
+            else:
+                raise ProvenanceError("缺少模型指纹")
+            inputs["inference_config"] = build_inference_config(self.cfg)
+            inputs["preprocessing_config"] = self.cfg.section("raster_preprocessing")
+            if str(inference.get("algorithm_version", "")) != INFERENCE_PIPELINE_VERSION:
+                raise ProvenanceError("识别算法版本已变化")
+            verify_stage_record(inference, "inference", inputs, raw)
+            report["inference"] = True
+        except Exception as exc:
+            self.state.safe_update(inference_done=False, mask_processed=False, auto_path_planned=False,
+                                   auto_path_valid=False, simulation_done=False, export_done=False)
+            if strict:
+                raise GateError(f"识别阶段证据失效：{exc}；请先重跑 segment（作物识别）", missing=["segment"])
+
+        if report["inference"]:
+            try:
+                processed, ox, oy, layers = cache_mod.load_mask_bundle(self.tif, suffix="_processed")
+                if processed is None or not mask_record:
+                    raise ProvenanceError("缺少优化掩膜或掩膜阶段溯源记录")
+                inputs = dict(mask_record.get("inputs") or {})
+                inputs.update({"inference_fingerprint": str(inference.get("fingerprint", "")),
+                               "raw_mask_sha256": str(inference.get("artifact_sha256", "")),
+                "mask_config": self.cfg.section("mask_processing")})
+                if str(mask_record.get("algorithm_version", "")) != str(MASK_REGULARIZATION_VERSION):
+                    raise ProvenanceError("掩膜算法版本已变化")
+                verify_stage_record(mask_record, "mask", inputs, processed)
+                mr = dict(getattr(self.state, "mask_result", {}) or {})
+                mr.update(layers or {})
+                mr["processed_mask"] = processed
+                mr["provenance"] = mask_record
+                self.state.safe_update(mask_result=mr, mask_processed=True, mask_offset_x=ox, mask_offset_y=oy)
+                report["mask"] = True
+            except Exception as exc:
+                self.state.safe_update(mask_processed=False, auto_path_planned=False,
+                                       auto_path_valid=False, simulation_done=False, export_done=False)
+                if strict:
+                    raise GateError(f"掩膜处理阶段证据失效：{exc}；请先重跑 process-mask（掩膜优化）", missing=["process-mask"])
+
+        if report["mask"] and require_path and bool(getattr(self.state, "auto_path_planned", False)):
+            try:
+                from band_evaluation import planning_config_with_mask_evidence
+                from cache import load_project_state
+                current_saved = load_project_state(self.tif) or saved
+                state_harvester = dict(getattr(self.state, "harvester_params", {}) or {})
+                runtime_harvester = dict(state_harvester)
+                if runtime_harvester.get("turn_radius_m") is None:
+                    runtime_harvester["turn_radius_m"] = float(self.cfg.MIN_TURN_RADIUS_M)
+                layout = dict(getattr(self.state, "path_artifact", {}) or {}).get("layout", {})
+                # 与 do_plan 同源重建语义掩膜（支撑层推导），否则 planning_support_mask 指纹对不上
+                processed = _attach_processed_mask(self)
+                mr = dict(getattr(self.state, "mask_result", {}) or {})
+                mr["provenance"] = mask_record
+                # 与 do_plan 共用同一构造函数：运行时键 + layout 选中集回填
+                base_config, _operator_note = _path_stage_config(self, runtime_harvester, layout)
+                config_evidence = planning_config_with_mask_evidence(base_config, mr, self.state, processed.shape)
+                path_config = _path_provenance_config(config_evidence)
+                path_inputs = dict(path_record.get("inputs") or {})
+                path_inputs["mask_fingerprint"] = str(mask_record.get("fingerprint", ""))
+                path_inputs.update({
+                    "path_config": path_config,
+                    "harvester": state_harvester,
+                    "harvester_param_sources": dict(getattr(self.state, "harvester_param_sources", {}) or {}),
+                    "turn_strategy": str(getattr(self.state, "turn_strategy", "auto")),
+                    "entry_point": getattr(self.state, "entry_point", None),
+                    "exit_point": getattr(self.state, "exit_point", None),
+                    "unload_points": list(getattr(self.state, "unload_points", []) or []),
+                    "forbidden_regions": list(getattr(self.state, "forbidden_regions", []) or []),
+                    "forbidden_regions_confirmed": bool(getattr(self.state, "forbidden_regions_confirmed", False)),
+                    "semantic_mask_fingerprints": _semantic_mask_fingerprints(config_evidence)})
+                artifacts = current_saved.get("auto_path") or []
+                artifact = {"full_path": [item.get("points", []) for item in artifacts],
+                    "segment_types": [item.get("segment_type", "work") for item in artifacts],
+                    "layout": dict(getattr(self.state, "path_artifact", {}) or {}).get("layout", {})}
+                if str(path_record.get("algorithm_version", "")) != PATH_PLANNING_VERSION:
+                    raise ProvenanceError("路径规划算法版本已变化")
+                verify_stage_record(path_record, "path", path_inputs, artifact)
+                report["path"] = True
+            except Exception as exc:
+                self.state.safe_update(auto_path_planned=False, auto_path_valid=False,
+                                       simulation_done=False, export_done=False)
+                if strict:
+                    raise GateError(f"路径阶段证据失效：{exc}；请先重跑 plan（路径规划）", missing=["plan"])
+        return report
 
     def _state_file_sig(self):
         """project_state.json 的磁盘指纹（存在性 + mtime_ns + size），用于并发防护。"""
@@ -367,15 +528,14 @@ def _attach_processed_mask(ctx: Ctx):
     for key, value in (layers or {}).items():
         if isinstance(value, np.ndarray) and value.shape[:2] == processed.shape[:2]:
             mr[key] = value
-    uncertain = mr.get("uncertain_residual_mask")
-    if isinstance(uncertain, np.ndarray):
-        mr["neutral_support_mask"] = uncertain
-    support = processed.copy()
-    headland = mr.get("headland_mask")
-    if isinstance(headland, np.ndarray):
-        support = cv2.bitwise_or(support, headland)
-    if isinstance(uncertain, np.ndarray):
-        support = cv2.bitwise_or(support, uncertain)
+    # DECISION-082: 支撑层与规划侧同源推导，不能只信缓存里的原始图层。
+    from row_geometry import derive_support_masks
+
+    support, neutral = derive_support_masks(
+        processed, mr.get("headland_mask"), mr.get("uncertain_residual_mask")
+    )
+    if neutral is not None:
+        mr["neutral_support_mask"] = neutral
     mr["planning_support_mask"] = support
     ctx.state.mask_result = mr
     ctx.state.mask_offset_x = ox
@@ -449,7 +609,13 @@ def _mask_result_or_gate(ctx: Ctx) -> dict:
 
 def do_load_image(ctx: Ctx, **_kw) -> dict:
     """load-image：等价界面「加载影像」（MW:2464→1872→WK:469）。写入初始项目状态。"""
-    _gate(bool(ctx.crs), "影像缺少投影信息，无法规划路径（GUI 同门禁）", missing=["投影信息"])
+    _gate(
+        bool(ctx.crs) and not getattr(ctx, "geo_error", ""),
+        "影像缺少可用的投影/地理坐标，无法规划路径（GUI 同门禁）"
+        + (f"：{ctx.geo_error}" if getattr(ctx, "geo_error", "") else ""),
+        missing=["投影信息"],
+    )
+    from cache import source_identity as _source_identity
     from provenance import file_sha256
 
     sha = file_sha256(ctx.tif)
@@ -457,6 +623,7 @@ def do_load_image(ctx: Ctx, **_kw) -> dict:
     ctx.state.safe_update(
         tif_path=ctx.tif,
         source_sha256=sha,
+        source_identity=_source_identity(ctx.tif),
         source_metadata={"crs": ctx.crs, "full_width": ctx.full_w, "full_height": ctx.full_h},
         display_w=ctx.disp_w,
         display_h=ctx.disp_h,
@@ -562,6 +729,109 @@ def do_set_field(ctx: Ctx, polygon: str | None = None, full_frame: bool = False,
         "area_m2": area_m2,
         "invalidated_downstream": had_analysis,
         "full_frame": full_frame,
+    }
+
+
+def _valid_area_mask(ctx: Ctx):
+    """影像有效区域（alpha/nodata 合并）在显示栅格上的布尔掩膜。
+
+    正射影像在田头缺数据时该处为 False；自动推导的田块边界不得伸进去。
+    """
+    import numpy as np
+    import rasterio
+    from rasterio.enums import Resampling
+
+    height = int(ctx.disp_h or 0)
+    width = int(ctx.disp_w or 0)
+    if height <= 0 or width <= 0:
+        return None
+    with rasterio.open(ctx.tif) as src:
+        mask = src.dataset_mask(out_shape=(height, width), resampling=Resampling.average)
+    return np.asarray(mask) > 127
+
+
+def do_derive_field(ctx: Ctx, buffer_m: float | None = None, **_kw) -> dict:
+    """derive-field：等价界面「自动推导田块边界」（DECISION-083）。
+
+    由已确认作业线的外包络加缓冲推导边界，缓冲取设定宽度与当地可用空间的
+    较小值，并裁剪到影像有效区域。只失效路径阶段，不重跑识别与掩膜。
+    """
+    _gate(bool(ctx.saved) or bool(ctx.state.source_sha256), "请先运行 load-image 加载影像", missing=["影像"])
+    catalog = getattr(ctx.state, "centerline_catalog", None) or {}
+    lines = [
+        item.get("centerline") or item.get("work_line")
+        for item in (catalog.get("items") or [])
+    ]
+    lines = [line for line in lines if line]
+    _gate(bool(lines), "请先运行 gen-worklines / select-worklines 生成作业线", missing=["作业线"])
+
+    mask_result = getattr(ctx.state, "mask_result", None) or {}
+    mpp = float((mask_result.get("diagnostics") or {}).get("meters_per_pixel") or 0.0)
+    angle = float(mask_result.get("main_angle") or 0.0)
+
+    from field_boundary import DEFAULT_BUFFER_M, derive_field_boundary
+
+    # 田头也是作物：边界基底用识别到的田面（作物 ∪ 田头），不能只用作业线。
+    import numpy as np
+
+    field_mask = None
+    body = mask_result.get("processed_mask")
+    headland = mask_result.get("headland_mask")
+    if body is not None:
+        field_mask = np.asarray(body) > 0
+        if headland is not None:
+            field_mask = field_mask | (np.asarray(headland) > 0)
+
+    try:
+        requested = DEFAULT_BUFFER_M if buffer_m is None else float(buffer_m)
+    except (TypeError, ValueError):
+        requested = DEFAULT_BUFFER_M
+    points, diagnostics = derive_field_boundary(
+        lines,
+        main_angle=angle,
+        mpp=mpp,
+        valid_mask=_valid_area_mask(ctx),
+        buffer_m=requested,
+        field_mask=field_mask,
+    )
+    _gate(
+        points is not None,
+        f"无法自动推导田块边界（{diagnostics.get('fallback_reason')}），请手动圈选",
+        missing=["田块边界"],
+    )
+    from row_geometry import sanitize_field_polygon_report
+
+    ring, report = sanitize_field_polygon_report(points)
+    _gate(
+        ring is not None,
+        f"自动推导的田块边界不可用（{report.get('reason') or 'unknown'}），请手动圈选",
+        missing=["田块边界"],
+    )
+    clean = [(float(p[0]), float(p[1])) for p in ring]
+    area_m2 = _field_area_m2(ctx.geo, clean) or None
+    _invalidate_from(ctx.state, "path")
+    source = (
+        "auto_recognized_field_surface"
+        if diagnostics.get("basis") == "recognized_field_surface"
+        else "auto_work_line_envelope"
+    )
+    ctx.state.safe_update(
+        field_boundary=list(clean),
+        field_area_m2=area_m2,
+        field_polygon_source=source,
+        field_polygon_prompted=True,
+        field_boundary_diagnostics=diagnostics,
+    )
+    from workflow import WorkflowUpdater
+
+    WorkflowUpdater.advance(ctx.state, "BOUNDARY_SET")
+    ctx.save("field")
+    return {
+        "points": len(clean),
+        "area_m2": area_m2,
+        "source": source,
+        "invalidated_downstream": True,
+        **diagnostics,
     }
 
 
@@ -916,20 +1186,81 @@ def _semantic_mask_fingerprints(config):
     }
 
 
+_PATH_PROVENANCE_EXCLUDED = {
+    "headland_mask", "planning_support_mask", "uncertain_residual_mask",
+    "uncertain_mask", "forbidden_mask", "neutral_support_mask",
+}
+
+
+def _path_provenance_config(executed_config) -> dict:
+    """镜像 WK:429-454：记录与校验共用同一套过滤规则。"""
+    return {
+        key: value
+        for key, value in dict(executed_config or {}).items()
+        if not str(key).startswith("_") and key not in _PATH_PROVENANCE_EXCLUDED
+    }
+
+
+def _path_planning_runtime(ctx, harvester: dict) -> tuple[dict, str]:
+    """镜像界面 MW:_desktop_path_planning_runtime_config（DECISION-001/007/082）。
+
+    规划执行与溯源校验共用同一份运行时键；否则会出现「自己规划、自己校验不过」。
+    DECISION-082：键集合直接复用界面侧同一个构造器，两条通道不再各写一份——
+    任何一侧少键或多键，都会让对方通道把没变过的路径判成输入指纹不一致。
+    """
+    from pyside6_app.workers import (
+        desktop_path_planning_runtime_config,
+        restore_operator_overrides,
+    )
+
+    state = ctx.state
+    selected_ids = [
+        str(value)
+        for value in (
+            getattr(state, "selected_centerline_ids", None)
+            or getattr(state, "selected_work_band_ids", [])
+            or []
+        )
+    ]
+    operator_note = ""
+    overrides, op_report = restore_operator_overrides(ctx.tif, with_report=True)
+    reason = str(op_report.get("reason") or "")
+    if reason in {"mask_version_mismatch", "tif_mismatch"}:
+        operator_note = "人工标定线已失效，本次规划使用算法中心线"
+    runtime = desktop_path_planning_runtime_config(
+        ctx.cfg,
+        harvester_params=harvester,
+        turn_strategy=str(getattr(state, "turn_strategy", "auto") or "auto"),
+        forbidden_regions_confirmed=bool(
+            getattr(state, "forbidden_regions_confirmed", False)
+        ),
+        machine_preset=getattr(state, "machine_preset", None),
+        selected_centerline_ids=selected_ids,
+        operator_overrides=overrides,
+    )
+    return runtime, operator_note
+
+
+def _path_stage_config(ctx, harvester: dict, layout=None) -> tuple[dict, str]:
+    """规划与校验共用的 path_config：界面快照 + layout 实际选中集回填。"""
+    runtime, operator_note = _path_planning_runtime(ctx, harvester)
+    config = _path_config_snapshot(runtime)
+    selection = None
+    if isinstance(layout, dict):
+        selection = layout.get("centerline_selection")
+        if not isinstance(selection, dict):
+            selection = layout.get("work_band_selection")
+    if isinstance(selection, dict):
+        config["selected_centerline_ids"] = list(selection.get("selected_ids") or [])
+    return config, operator_note
+
+
 def _attach_path_provenance(result, mask_result, state, executed_config):
     """镜像 WK:424-466（DECISION-001/013）。纯字典逻辑，因宿主在 Qt 外壳目录而内联镜像。"""
     from path_planner import PATH_PLANNING_VERSION
     from provenance import make_stage_record
 
-    excluded = {
-        "headland_mask", "planning_support_mask", "uncertain_residual_mask",
-        "uncertain_mask", "forbidden_mask", "neutral_support_mask",
-    }
-    path_config = {
-        key: value
-        for key, value in dict(executed_config or {}).items()
-        if not str(key).startswith("_") and key not in excluded
-    }
+    path_config = _path_provenance_config(executed_config)
     path_inputs = {
         "mask_fingerprint": str((dict(mask_result or {}).get("provenance", {}) or {}).get("fingerprint", "")),
         "path_config": path_config,
@@ -955,23 +1286,10 @@ def do_plan(ctx: Ctx, **_kw) -> dict:
     """plan：等价界面「路径规划」（MW:6844→PlanWorker→PP:9808）。门禁顺序对齐 MW:6859-6918。"""
     t0 = time.perf_counter()
     from band_evaluation import planning_config_with_mask_evidence
-    from cache import load_operator_paths
-    from operator_paths import planner_overrides
-    from row_geometry import MASK_REGULARIZATION_VERSION
 
-    # 人工标定线接入（界面 MW:6855-6869 同款；planner_overrides 内部 fail-safe，
-    # 版本/影像对不上的线一律不用，返回空替换表）
-    operator_payload = load_operator_paths(ctx.tif) or {}
-    overrides = {}
-    operator_note = ""
-    if operator_payload.get("lines"):
-        overrides, op_report = planner_overrides(
-            operator_payload, mask_version=int(MASK_REGULARIZATION_VERSION), tif_path=ctx.tif
-        )
-        reason = str(op_report.get("reason") or "")
-        if reason in {"mask_version_mismatch", "tif_mismatch"}:
-            operator_note = "人工标定线已失效，本次规划使用算法中心线"
+    # 人工标定线与运行时键统一由 _path_planning_runtime 提供（与校验侧共用）
     _gate(ctx.state.mask_result is not None, "请先完成掩膜优化", missing=["掩膜优化"])
+    ctx._verify_cached_stages(strict=True, require_path=False)
     _gate(bool(_catalog_items(ctx)), "请先完成'生成作业线'，再在'选择作业线'中勾选要采用的作业线。", missing=["作业线目录"])
     selected_ids = _selected_ids(ctx)
     _gate(bool(selected_ids), "请先在'选择作业线'中至少勾选一条作业线。", missing=["作业线勾选"])
@@ -1016,23 +1334,9 @@ def do_plan(ctx: Ctx, **_kw) -> dict:
         missing.append("GeoTIFF 地理坐标")
     _gate(not missing, "规划前检查未通过：缺少 " + "、".join(missing) + "，请补齐后再生成田间试验路径。", missing=missing)
 
-    selection_report = getattr(ctx.state, "centerline_selection_report", None) or {}
-    runtime = {
-        "min_turn_radius_m": float(hp["turn_radius_m"]),
-        "turn_strategy": str(getattr(ctx.state, "turn_strategy", "auto") or "auto"),
-        "service_point_mode": "reference_only",
-        "include_route_finish_extension": True,
-        "forbidden_mask_confirmed": bool(getattr(ctx.state, "forbidden_regions_confirmed", False)),
-    }
-    if selected_ids and selection_report.get("selection_origin") == "operator":
-        runtime["selected_centerline_ids"] = list(selected_ids)
-    # 人工标定线优先：替换表进 runtime（界面同款键 operator_centerlines）
-    if overrides:
-        runtime["operator_centerlines"] = overrides
-    from path_planner import normalize_turn_strategy
-
-    if normalize_turn_strategy(runtime["turn_strategy"]) == "contour":
-        runtime["route_order"] = "contour"
+    # 运行时键与校验侧共用同一构造函数（镜像界面 MW:351-415）
+    runtime, operator_note = _path_planning_runtime(ctx, hp)
+    runtime["_confirmed_centerline_catalog"] = getattr(ctx.state, "centerline_catalog", None) or {}
     planning = _path_config_snapshot(runtime)
     planning = planning_config_with_mask_evidence(planning, mr, ctx.state, processed.shape)
 
@@ -1135,11 +1439,16 @@ def do_plan(ctx: Ctx, **_kw) -> dict:
             "total_length_m": round(float(validation.get("total_length_m") or 0.0), 1),
             "work_length_m": round(float(validation.get("work_length_m") or 0.0), 1),
             "turn_length_m": round(float(validation.get("turn_length_m") or 0.0), 1),
-            "rolling_canopy_pct": round(float(validation.get("rolling_canopy_pct") or 0.0), 1),
-            "rolling_core_pct": round(float(validation.get("rolling_core_pct") or 0.0), 1),
             "track_core_overlap_pct": round(float(validation.get("track_core_overlap_pct") or 0.0), 1),
             "planned_target_geometric_coverage_pct": round(float(validation.get("planned_target_geometric_coverage_pct") or 0.0), 1),
             "issues": list(validation.get("issues") or []),
+            # DECISION-084：田头转弯段超限只作提示，不能混进 issues 影响合格判定。
+            "warnings": list(validation.get("warnings") or []),
+        },
+        "reference_estimates": {
+            "label": "参考值·理论估算",
+            "rolling_canopy_pct": round(float(validation.get("rolling_canopy_pct") or 0.0), 1),
+            "rolling_core_pct": round(float(validation.get("rolling_core_pct") or 0.0), 1),
         },
     }
     if not is_valid:
@@ -1174,7 +1483,24 @@ def do_export_txt(ctx: Ctx, out: str, force: bool = False, **_kw) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     from path_planner import export_machine_compatibility_path
 
-    export_result = export_machine_compatibility_path(geo_points, str(out_dir))
+    import numpy as np
+
+    boundary_warnings = list(getattr(ctx, "export_boundary_warnings", None) or [])
+    export_result = export_machine_compatibility_path(
+        geo_points,
+        str(out_dir),
+        field_polygon=(
+            np.asarray(getattr(ctx.state, "field_boundary", None), dtype=np.float64)
+            if len(getattr(ctx.state, "field_boundary", None) or []) >= 3
+            else None
+        ),
+        forbidden_regions=(getattr(ctx.state, "forbidden_regions", None) or []),
+        # 用户 2026-11-30 裁定：田界越界只提醒、不拦截坐标生成（界面同款）。
+        boundary_policy="warn",
+        # DECISION-081：导出压缩后的直弦补算履带/割台出界，只提醒不拦截。
+        meters_per_pixel=_export_meters_per_pixel(ctx),
+        harvester=dict(_effective_harvester_params(ctx.cfg, getattr(ctx.state, "harvester_params", None)) or {}),
+    )
     if not export_result:
         raise RuntimeError("机手兼容路径导出失败（export_machine_compatibility_path 返回空）")
     export_diag = export_result[1] if isinstance(export_result, tuple) and len(export_result) > 1 else {}
@@ -1186,6 +1512,8 @@ def do_export_txt(ctx: Ctx, out: str, force: bool = False, **_kw) -> dict:
     # 导出后回读验证（规格门槛：$PATH/$INFM/条数）
     import hashlib
 
+    from machine_path_format import MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE
+
     files_info = []
     for f in output_files:
         path = Path(f)
@@ -1195,6 +1523,12 @@ def do_export_txt(ctx: Ctx, out: str, force: bool = False, **_kw) -> dict:
         _gate(any("$PATH" in ln for ln in lines[:5]), f"导出文件缺少 $PATH 头：{path.name}")
         point_lines = [ln for ln in lines if ln.strip().upper().startswith("$PATH")]
         _gate(bool(point_lines), f"导出文件缺少路径点：{path.name}")
+        # 与写入端同一个上限常量，逐文件检查（不能只查最后一个文件、也不能写死别的数字）。
+        _gate(
+            len(point_lines) <= MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE,
+            f"导出文件 {path.name} 有 {len(point_lines)} 个航点，超过单文件上限 "
+            f"{MACHINE_COMPATIBILITY_MAX_POINTS_PER_FILE}，机手端无法导入",
+        )
         files_info.append(
             {
                 "file": str(path),
@@ -1202,14 +1536,36 @@ def do_export_txt(ctx: Ctx, out: str, force: bool = False, **_kw) -> dict:
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest()[:16],
             }
         )
-    _gate(len(point_lines) <= 5000, "路径点超过 5000，机手端无法导入，请抽稀后重试")
+
+    # DECISION-001: write manifests only after payload read-back validation.
+    path_result = _path_result_from_state(ctx)
+    envelope = dict((export_diag or {}).get("machine_envelope") or {})
+    manifests = []
+    points_by_file = {item["file"]: item["points"] for item in files_info}
+    for output_path in output_files:
+        manifests.append(_write_export_manifest(
+            ctx, str(output_path), "machine_compatibility_txt", path_result, geo_points,
+            exported_point_count=points_by_file.get(str(output_path)),
+            protocol_metadata={
+                "risks_confirmed": list(risks),
+                "force_used": bool(force),
+                "boundary_warnings": boundary_warnings,
+                "machine_envelope": envelope,
+            },
+        ))
 
     ctx.state.safe_update(export_done=True)
     from workflow import WorkflowUpdater
 
     WorkflowUpdater.advance(ctx.state, "EXPORTED")
     ctx.save("export")
-    return {"out_dir": str(out_dir), "files": files_info}
+    return {
+        "out_dir": str(out_dir),
+        "files": files_info,
+        "manifest": manifests[0] if len(manifests) == 1 else manifests,
+        "boundary_warnings": boundary_warnings,
+        "machine_envelope": envelope,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1270,6 +1626,54 @@ def _path_result_from_state(ctx: Ctx) -> dict:
     }
 
 
+def _export_meters_per_pixel(ctx) -> float | None:
+    """镜像界面 MainWindow._export_meters_per_pixel（导出补算出界所需比例尺）。"""
+    mask_result = getattr(ctx.state, "mask_result", None)
+    mask = mask_result.get("processed_mask") if isinstance(mask_result, dict) else None
+    if mask is None:
+        mask = getattr(ctx.state, "mask_raw", None)
+    if mask is None:
+        return None
+    try:
+        from row_geometry import meters_per_pixel
+
+        return float(meters_per_pixel(mask, ctx.geo, ctx.state))
+    except Exception:
+        return None
+
+
+def _is_boundary_export_warning(issue) -> bool:
+    """镜像界面 MainWindow._is_boundary_export_warning（DECISION-077）。
+
+    田界越界、履带离开语义支撑区等几何不符在导出阶段只提醒，不作为门禁；
+    其余几何类诊断（转弯运动学、套圈几何不可用、禁行区冲突等）按 DECISION-081
+    需要用户明确确认，命令层用 --force 表达接受；数据本身不成立仍然 fail-closed。
+    """
+    if isinstance(issue, dict):
+        issue = issue.get("raw") or issue.get("description", "")
+    detail = str(issue).removeprefix("转弯运动学不可行: ")
+    return detail.startswith((
+        "履带越界率 ",
+        "履带离开语义支撑区",
+        "整机平面包络越出田块 ",
+        "路线履带越界率",
+        "农机兼容转弯直线越出田块边界：point=",
+    )) or detail.endswith(" segment leaves field boundary") or (
+        detail == "inter-region transfer leaves field boundary"
+    )
+
+
+def _export_gate_fail_closed() -> bool:
+    """镜像界面 _export_gate_mode：ALIGN_EXPORT_GATE=fail_closed 时风险不可预授权。"""
+    return str(os.environ.get("ALIGN_EXPORT_GATE", "") or "").strip().lower() == "fail_closed"
+
+
+def _issue_detail(issue) -> str:
+    if isinstance(issue, dict):
+        return str(issue.get("description") or issue.get("raw") or issue)
+    return str(issue)
+
+
 def _export_risk_gate(ctx: Ctx, force: bool) -> tuple[list, list]:
     """镜像界面 _geo_export_payload 的风险确认链（MW:7410-7465；含转向评估/参数漂移检查）。
 
@@ -1288,11 +1692,37 @@ def _export_risk_gate(ctx: Ctx, force: bool) -> tuple[list, list]:
     segments = list(getattr(ctx.state, "auto_path", None) or [])
     _gate(
         bool(getattr(ctx.state, "auto_path_planned", False)) and bool(segments),
-        "当前没有可导出的路径，请先生成路径",
-        missing=["路径"],
+        "当前没有可导出的路径，请先运行 plan（路径规划）",
+        missing=["plan"],
     )
-    geo_points = list(getattr(ctx.state, "auto_path_geo", None) or [])
-    _gate(bool(geo_points), "缺少路径经纬度坐标，请重新运行 plan", missing=["路径坐标"])
+    ctx._verify_cached_stages(strict=True)
+    # DECISION-001/002/007: cache geo coordinates are never authoritative.
+    # Reconstruct pixel segments, recompute GeoTIFF coordinates and validate.
+    from path_planner import global_path_to_geo, validate_geo_points
+
+    full_path = [
+        [[float(p.pixel_x), float(p.pixel_y)] for p in (seg.points or [])]
+        for seg in segments
+        if len(getattr(seg, "points", []) or []) >= 2
+    ]
+    segment_types = [
+        str(getattr(seg, "segment_type", "work") or "work")
+        for seg in segments
+        if len(getattr(seg, "points", []) or []) >= 2
+    ]
+    _gate(bool(full_path), "缓存路径缺少像素路线，无法重新计算地理坐标；请先运行 plan", missing=["plan"])
+    geo_points = global_path_to_geo(full_path, ctx.geo, segment_types=segment_types)
+    try:
+        geo_points = validate_geo_points(
+            geo_points,
+            expected_count=sum(len(segment) for segment in full_path),
+            path_segments=full_path,
+            segment_types=segment_types,
+        )
+    except Exception as exc:
+        raise GateError(f"地理坐标校验失败：{exc}；请检查 GeoTIFF 坐标并先重跑 plan", missing=["有效地理坐标"])
+    _gate(bool(geo_points), "地理坐标重算结果为空；请检查 GeoTIFF 坐标并先重跑 plan", missing=["有效地理坐标"])
+    ctx.state.safe_update(auto_path_geo=geo_points)
 
     validation = dict(getattr(ctx.state, "path_validation", None) or {})
     artifact = dict(getattr(ctx.state, "path_artifact", None) or {})
@@ -1307,10 +1737,38 @@ def _export_risk_gate(ctx: Ctx, force: bool) -> tuple[list, list]:
     hard_reasons = list(turn_assessment.get("hard_reasons") or [])
     if bool(turn_assessment.get("kinematically_infeasible")):
         hard_reasons.append("路径包含仅供显示的不可执行直线连接")
-    if not path_valid or hard_reasons:
-        issues = list(validation.get("issues") or []) + hard_reasons
-        detail = "；".join(str(item) for item in issues[:5]) or "路径未经验证"
-        risks.append(f"路径未通过安全验证：{detail}")
+    validation_issues = list(validation.get("issues") or []) if not path_valid else []
+    issues = validation_issues + hard_reasons
+    boundary_warnings: list[str] = []
+    for issue in [*issues, *(validation.get("warnings") or [])]:
+        if _is_boundary_export_warning(issue):
+            detail = _issue_detail(issue)
+            if detail not in boundary_warnings:
+                boundary_warnings.append(detail)
+    geometry_risks: list[str] = []
+    seen_risks: set[str] = set()
+    for issue in issues:
+        if _is_boundary_export_warning(issue):
+            continue
+        detail = _issue_detail(issue)
+        key = detail.removeprefix("转弯运动学不可行: ")
+        if key in seen_risks:
+            continue
+        seen_risks.add(key)
+        geometry_risks.append(detail)
+    if not path_valid and not validation_issues and not hard_reasons:
+        # 数据本身不成立：没有任何校验结果可依据，继续 fail-closed。
+        raise GateError("路径未经验证（缺少校验结果）；请先重跑 plan（路径规划）", missing=["有效路径"])
+    if geometry_risks and _export_gate_fail_closed():
+        detail = "；".join(geometry_risks[:5])
+        raise GateError(
+            f"路径未通过安全验证（fail_closed 模式）：{detail}；请先重跑 plan（路径规划）",
+            missing=["有效路径"],
+        )
+    # DECISION-081：几何不符只提醒、由用户确认；命令层以 --force 表达「接受结果」。
+    risks.extend(geometry_risks)
+    # 界面同款：只有田界/支撑区类诊断时放行，记录到导出清单，由用户决定是否接受。
+    ctx.export_boundary_warnings = boundary_warnings
     planned_harvester = (artifact.get("planning_factors") or {}).get("harvester") or {}
     if planned_harvester:
         current = _effective_harvester_params(ctx.cfg, getattr(ctx.state, "harvester_params", None))
@@ -1338,7 +1796,8 @@ def _export_risk_gate(ctx: Ctx, force: bool) -> tuple[list, list]:
 
 def _write_export_manifest(ctx: Ctx, output_path: str, output_format: str,
                            path_result: dict, geo_points: list,
-                           protocol_metadata: dict | None = None) -> str:
+                           protocol_metadata: dict | None = None,
+                           exported_point_count: int | None = None) -> str:
     """镜像界面 _write_export_manifest（MW:7722-）：导出与审计证据不可分（DECISION-001）。"""
     import cache as cache_mod
     from importlib import metadata
@@ -1364,7 +1823,12 @@ def _write_export_manifest(ctx: Ctx, output_path: str, output_format: str,
         "format": output_format,
         "output_path": str(output_path),
         "output_sha256": file_sha256(output_path),
+        # point_count 是压缩前的地理坐标路径点数；exported_point_count 是写进该文件的
+        # 航点数（$PATH 行）。两者口径不同，必须同时记录，避免把 217 当成文件里的点数。
         "point_count": len(geo_points),
+        "exported_point_count": (
+            int(exported_point_count) if exported_point_count is not None else None
+        ),
         "tif_path": ctx.tif,
         "source_identity": cache_mod.source_identity(ctx.tif),
         "app_version": APP_VERSION,
@@ -2381,6 +2845,10 @@ def run_batch(ctx: Ctx, args) -> dict:
     _run_stage("select-worklines", do_select_worklines, select_all=True)
     if stop_after == "select-worklines":
         return _batch_done(out_dir, stage_runs, t_all, stop_after)
+    # 未显式给田界时，识别阶段用整幅影像，规划阶段改用自动推导边界
+    # （作业线外包络 + 缓冲，裁到影像有效区域），不把 nodata 当成田块。
+    if not args.field_polygon:
+        _run_stage("derive-field", do_derive_field, buffer_m=getattr(args, "buffer_m", None))
     _run_stage("set-entry", do_set_entry, auto=True)
     if stop_after == "set-entry":
         return _batch_done(out_dir, stage_runs, t_all, stop_after)
@@ -2496,9 +2964,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--polygon", help="边界点 JSON：'[[x,y],...]' 或 @文件.json（显示像素坐标）")
     p.add_argument("--full-frame", action="store_true", help="整幅影像作为田块")
 
+    p = sub.add_parser("derive-field", help="由作业线自动推导田块边界（需先有作业线）")
+    _add_tif(p)
+    p.add_argument("--buffer-m", type=float, default=None, help="缓冲宽度上限（米，默认 3.0）")
+
     p = sub.add_parser("load-model", help="加载识别模型")
     _add_tif(p)
     p.add_argument("--model", required=True, help="模型文件路径（.pt/.engine）")
+
 
     p = sub.add_parser("segment", help="作物识别（YOLO 实例分割）")
     _add_tif(p)
@@ -2611,6 +3084,7 @@ def _dispatch(cmd: str, ctx: Ctx, args) -> dict:
     table = {
         "load-image": lambda: do_load_image(ctx),
         "set-field": lambda: do_set_field(ctx, polygon=args.polygon, full_frame=args.full_frame),
+        "derive-field": lambda: do_derive_field(ctx, buffer_m=args.buffer_m),
         "load-model": lambda: do_load_model(ctx, model=args.model),
         "segment": lambda: do_segment(ctx, timeout_s=args.timeout),
         "process-mask": lambda: do_process_mask(ctx),
@@ -2670,6 +3144,8 @@ def main(argv: list | None = None) -> int:
         # run-batch 的 set-field 缺省整幅
         if args.cmd == "run-batch" and not args.field_polygon:
             args.full_frame = True
+        # 无影像命令（doctor/query-cache）也要用真实配置，而不是代码默认值
+        _ensure_config_loaded()
         if args.cmd in _NO_TIF_COMMANDS:
             ctx = None
         else:

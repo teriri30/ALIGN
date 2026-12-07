@@ -1,5 +1,6 @@
 """项目缓存：保存影像对应的完整工作状态，支持跨会话继续处理。"""
 import os, json, hashlib, datetime
+import logging
 import shutil
 import math
 import threading
@@ -29,6 +30,7 @@ _STATE_SAVE_QUEUE_LOCK = threading.Lock()
 _SAVE_SESSION_ID = uuid.uuid4().hex
 _SAVE_REVISION_LOCK = threading.Lock()
 _LAST_SAVE_REVISION = 0
+_LOG = logging.getLogger(__name__)
 
 
 def _next_save_revision() -> int:
@@ -883,6 +885,12 @@ def _build_project_state_payload(
         "tif_path": os.path.abspath(tif_path),
         "field_boundary": _jsonable(getattr(state, "field_boundary", [])),
         "field_area_m2": float(getattr(state, "field_area_m2", 0.0) or 0.0),
+        # DECISION-083/086：边界来源必须落盘，否则重开项目后 provenance 丢失来源。
+        "field_polygon_source": str(getattr(state, "field_polygon_source", "") or ""),
+        "field_polygon_prompted": bool(getattr(state, "field_polygon_prompted", False)),
+        "field_boundary_diagnostics": _jsonable(
+            getattr(state, "field_boundary_diagnostics", None) or {}
+        ),
         "forbidden_regions": _jsonable(getattr(state, "forbidden_regions", [])),
         "forbidden_regions_confirmed": bool(
             getattr(state, "forbidden_regions_confirmed", False)
@@ -1029,6 +1037,7 @@ def _write_project_state_payload(tif_path: str, payload: Dict[str, Any]) -> bool
     return True
 
 
+# DECISION-081：写入被拒绝或抛异常时必须让调用方看到失败，不能静默丢数据。
 def save_project_state(tif_path: str, state, stage: str = "", commit_callback=None) -> bool:
     """Serialize the latest state and its independent operation history."""
     if not tif_path or state is None:
@@ -1047,10 +1056,12 @@ def save_project_state(tif_path: str, state, stage: str = "", commit_callback=No
     with _project_lock(tif_path):
         if commit_callback is not None and not bool(commit_callback()):
             return False
-        _write_project_history(tif_path, history)
+        history_written = _write_project_history(tif_path, history)
         if commit_callback is not None and not bool(commit_callback()):
             return False
-        return _write_project_state_payload(tif_path, payload)
+        state_written = _write_project_state_payload(tif_path, payload)
+        # DECISION-025：历史与最近状态必须同一次保存成对落盘；任一被拒绝都算失败。
+        return bool(history_written and state_written)
 
 
 def request_project_state_save(
@@ -1100,14 +1111,32 @@ def request_project_state_save(
             ) = item
             try:
                 with _project_lock(path):
-                    _write_project_history(path, current_history)
-                    _write_project_state_payload(path, current_payload)
+                    history_written = _write_project_history(path, current_history)
+                    state_written = _write_project_state_payload(path, current_payload)
             except Exception as exc:
                 if error_callback is not None:
                     try:
                         error_callback(current_stage, exc)
                     except Exception:
                         pass
+                else:
+                    _LOG.error("项目缓存保存失败（stage=%s）：%s", current_stage, exc)
+                continue
+            if not (history_written and state_written):
+                # DECISION-025: a rejected write means the disk already holds a
+                # newer project generation/revision.  Silently dropping it used
+                # to lose every later save of a restored project, so surface it.
+                rejected = RuntimeError(
+                    "项目缓存写入被拒绝：磁盘上的项目代数或修订号比本次更新"
+                    f"（stage={current_stage}）"
+                )
+                if error_callback is not None:
+                    try:
+                        error_callback(current_stage, rejected)
+                    except Exception:
+                        pass
+                else:
+                    _LOG.error("%s", rejected)
 
     threading.Thread(
         target=worker,

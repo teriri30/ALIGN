@@ -51,7 +51,7 @@ class ExplicitPopupComboBox(QComboBox):
 
 TASK_DEFS = [
     {"id": "import_img", "label": "影像导入", "hint": "加载航拍正射影像 GeoTIFF 文件（必须含地理坐标）。", "color": "#6FA37F", "action": "导入"},
-    {"id": "draw_field", "label": "田块圈选", "hint": "在影像上圈选田块作业范围。", "color": "#5EAF6E", "action": "圈选"},
+    {"id": "draw_field", "label": "田块圈选", "hint": "在影像上圈选田块作业范围。", "color": "#5EAF6E", "action": "圈选", "secondary_action": "自动推导"},
     {"id": "segment", "label": "作物识别", "hint": "使用训练好的模型识别作物种植带（像素级分割）。", "color": "#649C7E", "action": "运行"},
     {"id": "process", "label": "掩膜优化", "hint": "对识别掩膜去噪、聚合，提取清晰的种植带几何。", "color": "#648C82", "action": "处理"},
     {"id": "centerline_generate", "label": "生成作业线", "hint": "从识别出的种植带生成收割路线（作业线）。", "color": "#5EAF8A", "action": "生成"},
@@ -100,6 +100,8 @@ class TaskRow(QWidget):
     #: 两者分开，是因为「选择作业线」这类步骤点行只应该展开卡片，
     #: 点按钮才应该确认选择（否则用户想打开卡片看一眼就直接被确认了）。
     action_clicked = Signal(str)
+    #: 第二按钮（「自动推导」）只对部分步骤存在，例如田块圈选。
+    secondary_action_clicked = Signal(str)
     delete_clicked = Signal(str)
 
     def __init__(self, task_def, parent=None):
@@ -162,6 +164,20 @@ class TaskRow(QWidget):
         self._delete_btn.setStyleSheet(self._secondary_button_style())
         self._delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.tid))
 
+        # DECISION-086：「自动推导边界」是田块圈选的并列入口，不替代人工圈选。
+        self._secondary_btn = None
+        secondary_text = task_def.get("secondary_action")
+        if secondary_text:
+            self._secondary_btn = SpringButton(secondary_text)
+            self._secondary_btn.setFixedSize(74, 28)
+            self._secondary_btn.setToolTip(
+                "由已识别田面（作物 ∪ 田头）自动推导田块边界，不需要手动圈选"
+            )
+            self._secondary_btn.setStyleSheet(self._secondary_button_style())
+            self._secondary_btn.clicked.connect(
+                lambda: self.secondary_action_clicked.emit(self.tid)
+            )
+
         self._busy = BreathingDot(8)
         self._busy.setVisible(False)
         self._progress = ShimmerBar()
@@ -181,6 +197,8 @@ class TaskRow(QWidget):
         action_row.setSpacing(6)
         action_row.addWidget(self._status, 1)
         action_row.addWidget(self._action_btn)
+        if self._secondary_btn is not None:
+            action_row.addWidget(self._secondary_btn)
         action_row.addWidget(self._delete_btn)
 
         outer = QVBoxLayout(self)
@@ -942,6 +960,8 @@ class TaskPanel(QWidget):
     export_csv_requested = Signal()
     export_img_requested = Signal()
     field_drawing_requested = Signal()
+    #: DECISION-086：「自动推导边界」按钮，与人工圈选并列。
+    field_derive_requested = Signal()
     model_changed = Signal(str)
     mask_strength_changed = Signal(str)
     machine_preset_changed = Signal(str)
@@ -1166,6 +1186,7 @@ class TaskPanel(QWidget):
         self._task_widgets[tid] = row
         row.clicked.connect(self._on_task_clicked)
         row.action_clicked.connect(self._on_task_action)
+        row.secondary_action_clicked.connect(self._on_task_secondary_action)
         row.delete_clicked.connect(self.step_deleted.emit)
         return row
 
@@ -1458,6 +1479,20 @@ class TaskPanel(QWidget):
             self._expand_card_for_task(tid)
             return
         self._on_task_clicked(tid)
+
+    def _on_task_secondary_action(self, tid):
+        """第二按钮：目前只有田块圈选行的「自动推导」（DECISION-086）。"""
+        if tid != "draw_field":
+            return
+        row = self._task_widgets.get(tid)
+        blocker = getattr(row, "_blocker", "") if row is not None else ""
+        if blocker:
+            self.show_task_guidance(tid, blocker, force=True)
+            if row is not None:
+                row.flash_blocker(blocker)
+            return
+        self.clear_task_guidance()
+        self.field_derive_requested.emit()
 
     def _expand_card_for_task(self, tid):
         for index, group in enumerate(STEP_GROUPS):

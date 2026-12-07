@@ -165,6 +165,11 @@ class AppState:
 
         self.field_boundary: List[Tuple[float, float]] = []
         self.field_area_m2: float = 0.0
+        # DECISION-083/086：边界来源必须显式记录并进入 provenance。
+        # `user_drawn`/`gui`/`cli` 为人工圈选，`auto_*` 为自动推导。
+        self.field_polygon_source: str = ""
+        self.field_polygon_prompted: bool = False
+        self.field_boundary_diagnostics: Optional[Dict[str, Any]] = None
         self.field_drawing_active: bool = False
         self.field_temp_point: Optional[Tuple[float, float]] = None
         self.field_drag_idx: int = -1
@@ -304,6 +309,8 @@ class AppState:
         """Capture one logical workflow transaction for global undo/redo."""
         fields = (
             "field_boundary", "field_area_m2", "field_original_boundary",
+            "field_polygon_source", "field_polygon_prompted",
+            "field_boundary_diagnostics",
             "forbidden_regions", "forbidden_regions_confirmed",
             "current_model_name", "current_model_path", "model_sha256",
             "historical_model_name", "historical_model_path", "historical_model_sha256",

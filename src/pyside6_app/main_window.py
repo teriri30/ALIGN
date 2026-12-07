@@ -7,7 +7,7 @@ from copy import copy, deepcopy
 from typing import Optional, List, Tuple
 import numpy as np
 import cv2
-from PySide6.QtCore import Qt, QThread, QTimer, Slot, QPointF
+from PySide6.QtCore import Qt, QThread, QTimer, Slot, QPointF, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
@@ -59,7 +59,7 @@ from pyside6_app.styles import (
 )
 from pyside6_app.task_state import TASK_ORDER, TASK_LABELS, derive_task_statuses, rollback_summary, build_task_guidance
 from workflow import WorkflowUpdater, AnimationEngine
-from xingguang_export import XINGGUANG_WAYPOINT_MODE
+from xingguang_export import XINGGUANG_MAX_POINTS, XINGGUANG_WAYPOINT_MODE
 from harvester_presets import (
     MACHINE_LABELS, MACHINE_PROTOCOLS, REFERENCE_PARAMETER_SOURCE,
     SCAU_MACHINE, XINGGUANG_MACHINE, machine_for_strategy,
@@ -99,6 +99,10 @@ PERSISTED_ANNOTATION_LAYERS = ("reference_lines",)
 
 
 class MainWindow(QMainWindow):
+    # DECISION-025：异步保存被拒绝或失败必须让用户看到，不能静默丢数据。
+    # 后台保存线程只发射信号，界面更新统一回到 GUI 线程。
+    project_save_failed = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ALIGN 农机作业规划系统")
@@ -140,6 +144,8 @@ class MainWindow(QMainWindow):
         # planning geometry remains the source for simulation and validation.
         self._machine_route_preview = None
         self._route_display_mode = "continuous"
+        # 最近一次导出补算的履带/割台出界报告（仅提醒，不拦截导出）。
+        self._export_envelope_report = None
         self._log = AppLogger()
         self._journal = ProjectJournal()
         # 交互日志：记的是"用户做了什么"，与项目日志（错误/配置变更）分工不同。
@@ -345,68 +351,33 @@ class MainWindow(QMainWindow):
     def _desktop_path_planning_runtime_config(self, harvester=None):
         """Return the runtime overrides shared by planning and export checks.
 
-        DECISION-001/007: the path provenance must describe the exact desktop
-        execution contract.  In particular, the desktop workflow keeps
-        service points as references and writes the final short exit
-        extension into the shared compatibility control route.  A contour
-        request owns its field-wide ordering; a legacy ``route_order`` value
-        must not bring back adjacent-row execution.
+        DECISION-001 / DECISION-007 / DECISION-082: 规划记录、导出校验与项目重开（CacheRestoreWorker）
+        必须走同一份构造器；任何一侧少键都会把没变过的路径判成输入指纹不一致。
         """
+        from pyside6_app.workers import desktop_path_planning_runtime_config
+
         params = self._effective_harvester_params(
             harvester if isinstance(harvester, dict) else self.state.harvester_params
         )
-        turn_strategy = str(
-            getattr(self.state, "turn_strategy", "auto") or "auto"
-        )
-        xingguang_protocol = preset_protocol(
-            self.state.machine_preset, self._machine_presets()
-        ) == "xingguang_json"
-        runtime = {
-            "min_turn_radius_m": float(params["turn_radius_m"]),
-            "turn_strategy": turn_strategy,
-            "service_point_mode": "reference_only",
-            "include_route_finish_extension": (
-                turn_strategy != XINGGUANG_WAYPOINT_MODE
-                and not xingguang_protocol
-            ),
-            "headland_turn_extension_m": float(self.cfg.HEADLAND_TURN_EXTENSION_M),
-            "forbidden_mask_confirmed": bool(
-                getattr(self.state, "forbidden_regions_confirmed", False)
-            ),
-        }
-        selected_ids = list(
-            getattr(self.state, "selected_centerline_ids", None)
-            or getattr(self.state, "selected_work_band_ids", [])
-            or []
-        )
-        selection_report = (
-            getattr(self.state, "centerline_selection_report", None)
-            or getattr(self.state, "work_band_selection_report", {})
-            or {}
-        )
-        if selected_ids and selection_report.get("selection_origin") == "operator":
-            runtime["selected_centerline_ids"] = selected_ids
-        # 人工标定线优先：只要本项目存在与当前掩膜版本匹配的标定线，规划就用它
-        # 替换算法中心线（导出、转弯、栅格化随同一条线走）。
         try:
             operator_overrides = self._operator_overrides()
         except Exception:
             operator_overrides = {}
-        if operator_overrides:
-            runtime["operator_centerlines"] = operator_overrides
-        try:
-            from path_planner import normalize_turn_strategy
-
-            if normalize_turn_strategy(turn_strategy) == "contour":
-                runtime["route_order"] = "contour"
-        except Exception:
-            if turn_strategy.strip().lower() in {"contour", "spiral"}:
-                runtime["route_order"] = "contour"
-        if xingguang_protocol and runtime.get("route_order") == "contour":
-            # DECISION-075/076: the optional half-meter extension creates
-            # separate approach endpoints closer than the JSON protocol allows.
-            runtime["work_line_endpoint_extension_m"] = 0.0
-        return runtime
+        return desktop_path_planning_runtime_config(
+            self.cfg,
+            harvester_params=params,
+            turn_strategy=str(getattr(self.state, "turn_strategy", "auto") or "auto"),
+            forbidden_regions_confirmed=bool(
+                getattr(self.state, "forbidden_regions_confirmed", False)
+            ),
+            machine_preset=getattr(self.state, "machine_preset", None),
+            selected_centerline_ids=(
+                getattr(self.state, "selected_centerline_ids", None)
+                or getattr(self.state, "selected_work_band_ids", [])
+                or []
+            ),
+            operator_overrides=operator_overrides,
+        )
 
     @staticmethod
     def _normalise_harvester_param_source(source) -> str:
@@ -597,6 +568,7 @@ class MainWindow(QMainWindow):
         self._add_action(tm, "掩膜优化", None, self._on_mask_process)
         tm.addSeparator()
         self._add_action(tm, "田块圈选", "Ctrl+B", self._on_toggle_field_drawing)
+        self._add_action(tm, "自动推导田块边界", None, self._on_derive_field_boundary)
         self._add_action(tm, "绘制禁行区", "Ctrl+Shift+B", self._on_toggle_forbidden_drawing)
         self._add_action(tm, "清除全部禁行区", None, self._on_clear_forbidden_regions)
         self._add_action(tm, "布设起终点与卸粮点", None, self._on_toggle_entry_exit)
@@ -940,6 +912,7 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.image_view, 1)
         self.log_panel = LogPanel()
         rl.addWidget(self.log_panel)
+        self.project_save_failed.connect(self._on_project_save_failed)
         sp.addWidget(rp); sp.setStretchFactor(0,0); sp.setStretchFactor(1,1); lo.addWidget(sp, 1)
         # 左侧任务清单在启动时保持一个不挤占的宽度（约 1/6 屏），避免被
         # 右侧影像区挤压到最小宽度；同时设最小宽度防止拖得太窄文字被裁切。
@@ -972,6 +945,7 @@ class MainWindow(QMainWindow):
         tp.export_csv_requested.connect(self._on_export_csv_geo)
         tp.export_img_requested.connect(self._on_export_img)
         tp.field_drawing_requested.connect(self._on_toggle_field_drawing)
+        tp.field_derive_requested.connect(self._on_derive_field_boundary)
         tp.model_changed.connect(self._on_model_combo_changed)
         tp.mask_strength_changed.connect(self._on_mask_strength_changed)
         tp.machine_preset_changed.connect(self._on_machine_preset_changed)
@@ -2222,9 +2196,23 @@ class MainWindow(QMainWindow):
                 tif_path,
                 self.state,
                 stage="operation_history",
+                on_error=lambda stage, exc: self.project_save_failed.emit(
+                    f"{stage}：{exc}"
+                ),
             )
         except Exception as exc:
             self._log.info(f"operation history cache save failed: {exc}")
+
+    @Slot(str)
+    def _on_project_save_failed(self, message: str):
+        """Surface an asynchronous project-save rejection or failure to the user."""
+        text = f"项目自动保存失败：{message}"
+        self._log.error(text)
+        try:
+            self.log_panel.error(text)
+            self.lbl_status.setText("项目自动保存失败")
+        except Exception:
+            pass
 
     @Slot(dict)
     def _on_cache_restore_done(self, payload):
@@ -2294,6 +2282,8 @@ class MainWindow(QMainWindow):
                 k: v for k, v in saved.items()
                 if k in (
                     'field_boundary', 'field_area_m2', 'entry_point', 'exit_point',
+                    'field_polygon_source', 'field_polygon_prompted',
+                    'field_boundary_diagnostics',
                     'forbidden_regions', 'forbidden_regions_confirmed',
                     'unload_points', 'unload_point', 'entry_point_locked',
                     'exit_point_locked', 'unload_point_locked', 'workflow_step',
@@ -2316,6 +2306,14 @@ class MainWindow(QMainWindow):
             }
             restored_state.update(self._cache_model_identity_updates(saved))
             restored_state.update(path_restore["state_updates"])
+            # DECISION-025：磁盘快照带着它写入时的项目代数。不恢复它，新会话会
+            # 保留自己更低的代数，之后每一次保存都被判为“过期写入”而静默拒绝。
+            try:
+                saved_generation = int(saved.get("project_generation", 0) or 0)
+            except (TypeError, ValueError):
+                saved_generation = 0
+            current_generation = int(getattr(self.state, "project_generation", 0) or 0)
+            restored_state["project_generation"] = max(saved_generation, current_generation)
             # A cache written before the closing-loop repair can still hold a
             # self-intersecting outline.  Repair it on restore as well, so an
             # existing project is usable without redrawing the field; an
@@ -2466,14 +2464,13 @@ class MainWindow(QMainWindow):
                             if isinstance(value, np.ndarray) and value.shape[:2] == processed_mask.shape[:2]:
                                 mr[key] = value
                         uncertain = mr.get("uncertain_residual_mask")
-                        if isinstance(uncertain, np.ndarray):
-                            mr["neutral_support_mask"] = uncertain
-                        support = processed_mask.copy()
-                        headland = mr.get("headland_mask")
-                        if isinstance(headland, np.ndarray):
-                            support = cv2.bitwise_or(support, headland)
-                        if isinstance(uncertain, np.ndarray):
-                            support = cv2.bitwise_or(support, uncertain)
+                        from row_geometry import derive_support_masks
+
+                        support, neutral = derive_support_masks(
+                            processed_mask, mr.get("headland_mask"), uncertain
+                        )
+                        if neutral is not None:
+                            mr["neutral_support_mask"] = neutral
                         mr["planning_support_mask"] = support
                         self.state.mask_result = mr
                     self.state.mask_offset_x = proc_ox
@@ -2583,8 +2580,14 @@ class MainWindow(QMainWindow):
             return
         try:
             from cache import save_project_state, wait_for_project_state_saves
-            save_project_state(self._tif_path, self.state, stage="manual_save")
+            saved = save_project_state(self._tif_path, self.state, stage="manual_save")
             wait_for_project_state_saves(self._tif_path, timeout=2.0)
+            if not saved:
+                # DECISION-025：写入被拒绝说明磁盘上有更新的项目代数或修订号，
+                # 绝不能继续提示“已保存”。
+                raise RuntimeError(
+                    "磁盘上的项目代数或修订号比当前会话更新，本次保存被拒绝"
+                )
             self.log_panel.success("项目已保存")
             self.lbl_status.setText("项目已保存")
         except Exception as e:
@@ -3251,13 +3254,61 @@ class MainWindow(QMainWindow):
 
     def _clear_machine_route_preview(self):
         self._machine_route_preview = None
+        self._export_envelope_report = None
         self._route_display_mode = "continuous"
         if hasattr(self, "image_view"):
             viewer = self.image_view.viewer
             if hasattr(viewer, "clear_overlay_layer"):
                 viewer.clear_overlay_layer("route")
+                viewer.clear_overlay_layer("export_outside_field")
             self.image_view.set_machine_route_available(False)
             self.image_view.set_route_display_mode("continuous")
+
+    def _export_meters_per_pixel(self):
+        """Return the verified metric scale used for export-time footprint reporting."""
+        mask_result = getattr(self.state, "mask_result", None)
+        mask = mask_result.get("processed_mask") if isinstance(mask_result, dict) else None
+        if not isinstance(mask, np.ndarray):
+            mask = getattr(self.state, "mask_raw", None)
+        if not isinstance(mask, np.ndarray):
+            return None
+        try:
+            from row_geometry import meters_per_pixel
+
+            return float(meters_per_pixel(mask, self.geo, self.state))
+        except Exception as exc:
+            self._log.warning(f"导出履带/割台出界补算缺少可用比例尺：{exc}")
+            return None
+
+    def _draw_export_envelope_warnings(self, report):
+        """Mark export-time track/cutter outside-field positions (提醒，不拦截导出).
+
+        DECISION-081：导出补算的履带/割台出界只在画布提醒，不拦截导出。
+        """
+        if not hasattr(self, "image_view"):
+            return
+        viewer = self.image_view.viewer
+        if not hasattr(viewer, "begin_overlay_layer"):
+            return
+        violations = list((report or {}).get("violations") or [])
+        viewer.clear_overlay_layer("export_outside_field")
+        if not violations:
+            return
+        viewer.begin_overlay_layer("export_outside_field")
+        try:
+            for item in violations[:50]:
+                point = list(item.get("point") or [])
+                if len(point) != 2:
+                    continue
+                x, y = float(point[0]), float(point[1])
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    continue
+                part = str(item.get("part") or "")
+                label = "履带出界" if part.startswith("track") else "割台出界"
+                viewer.draw_circle(x, y, radius=9, color=(255, 0, 0))
+                viewer.draw_text(x + 10.0, y - 10.0, label, color=(255, 0, 0), size=10)
+        finally:
+            viewer.end_overlay_layer()
 
     @staticmethod
     def _canonical_route_display_info(path_result):
@@ -4541,6 +4592,124 @@ class MainWindow(QMainWindow):
         self.task_panel.set_task_status("draw_field", "done")
         self._sync_task_statuses()
         WorkflowUpdater.advance(self.state, "BOUNDARY_SET")
+
+    def _on_derive_field_boundary(self):
+        """DECISION-086：「自动推导边界」按钮——由识别田面推导，不替代人工圈选。
+
+        基底是作物 ∪ 田头掩膜（田头也是作物），再裁到影像有效区域。
+        只失效路径阶段：识别与掩膜本来就是推导的输入，不能反过来被清掉。
+        """
+        import numpy as np
+
+        from field_boundary import DEFAULT_BUFFER_M, derive_field_boundary
+        from row_geometry import sanitize_field_polygon_report
+
+        if getattr(self, "_tif_rgb", None) is None:
+            self.log_panel.error("请先导入影像，再自动推导田块边界")
+            return
+        mask_result = getattr(self.state, "mask_result", None) or {}
+        body = mask_result.get("processed_mask")
+        if body is None:
+            self.log_panel.error("自动推导边界需要先完成作物识别与掩膜优化")
+            self._guide_blocked_action(
+                "derive_field",
+                "自动推导边界需要识别结果；请点击：作物识别，运行识别后再点掩膜优化",
+            )
+            return
+        catalog = getattr(self.state, "centerline_catalog", None) or {}
+        lines = [
+            item.get("centerline") or item.get("work_line")
+            for item in (catalog.get("items") or [])
+        ]
+        lines = [line for line in lines if line]
+        if not lines:
+            self.log_panel.error("自动推导边界需要先生成作业线")
+            self._guide_blocked_action(
+                "derive_field", "自动推导边界需要作业线；请点击：生成作业线，然后再点自动推导"
+            )
+            return
+
+        field_mask = np.asarray(body) > 0
+        headland = mask_result.get("headland_mask")
+        if headland is not None:
+            field_mask = field_mask | (np.asarray(headland) > 0)
+        mpp = float((mask_result.get("diagnostics") or {}).get("meters_per_pixel") or 0.0)
+        angle = float(mask_result.get("main_angle") or 0.0)
+        points, diagnostics = derive_field_boundary(
+            lines,
+            main_angle=angle,
+            mpp=mpp,
+            valid_mask=self._valid_area_mask(),
+            buffer_m=DEFAULT_BUFFER_M,
+            field_mask=field_mask,
+        )
+        if points is None:
+            self.log_panel.error(
+                f"无法自动推导田块边界（{diagnostics.get('fallback_reason')}），请手动圈选"
+            )
+            return
+        ring, report = sanitize_field_polygon_report(points)
+        if ring is None:
+            self.log_panel.error(
+                f"自动推导的田块边界不可用（{report.get('reason') or 'unknown'}），请手动圈选"
+            )
+            return
+        clean = [(float(p[0]), float(p[1])) for p in ring]
+        area_m2 = self._field_area_m2(clean)
+        source = (
+            "auto_recognized_field_surface"
+            if diagnostics.get("basis") == "recognized_field_surface"
+            else "auto_work_line_envelope"
+        )
+        self._save_system_undo("自动推导田块边界")
+        self.state.safe_update(
+            field_boundary=list(clean),
+            field_area_m2=area_m2,
+            field_polygon_source=source,
+            field_polygon_prompted=True,
+            field_boundary_diagnostics=diagnostics,
+        )
+        self._invalidate_analysis_from(
+            "path", "田块边界已变化，必须重新规划路径", keep_route_preview=False
+        )
+        self._field_drawing = False
+        self._field_pts = []
+        self._sync_drawing_mode()
+        self._clear_field_overlay()
+        self._sync_display_layer_availability()
+        self._draw_reference_lines_overlay()
+        area_info = self._estimate_field_area(clean)
+        self.log_panel.success(
+            f"已自动推导田块边界: {len(clean)} 个顶点 | 面积 = {area_info}"
+        )
+        self._journal.info(f"自动推导田块边界: {len(clean)} 个顶点, 面积={area_info}")
+        self._log_action(
+            "field.derive", "", vertices=len(clean), area_m2=round(float(area_m2), 3), source=source
+        )
+        self.task_panel.set_task_status("draw_field", "done")
+        self._sync_task_statuses()
+        WorkflowUpdater.advance(self.state, "BOUNDARY_SET")
+
+    def _valid_area_mask(self):
+        """影像有效区域掩膜（True=有数据）。与 CLI ``derive-field`` 同一口径。"""
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+
+        path = getattr(self.state, "tif_path", "") or ""
+        body = (getattr(self.state, "mask_result", None) or {}).get("processed_mask")
+        if not path or not os.path.exists(path) or body is None:
+            return None
+        height, width = int(body.shape[0]), int(body.shape[1])
+        try:
+            with rasterio.open(path) as src:
+                mask = src.dataset_mask(
+                    out_shape=(height, width), resampling=Resampling.average
+                )
+        except Exception as exc:  # pragma: no cover - 影像读取失败时按无裁剪处理
+            self.log_panel.warn(f"读取影像有效区域失败，按不裁剪推导（{exc}）")
+            return None
+        return np.asarray(mask) > 127
 
     @staticmethod
     def _normalise_field_boundary(points):
@@ -7782,7 +7951,7 @@ class MainWindow(QMainWindow):
         # geometry construction and unavailable metrics still need review.
         return detail.startswith((
             "履带越界率 ",
-            "履带离开语义支撑区 ",
+            "履带离开语义支撑区",
             "整机平面包络越出田块 ",
             "路线履带越界率",
             "农机兼容转弯直线越出田块边界：point=",
@@ -10740,7 +10909,9 @@ class MainWindow(QMainWindow):
                 waypoints = dict.fromkeys(
                     point for segment in pr.get("full_path", []) for point in self._coerce_points(segment)
                 )
-                if len(waypoints) <= 1000:
+                # 超过协议单文件上限的路线本来也导不出去，不必逐点画圈；
+                # 阈值直接用协议常量，避免和导出上限各写一个数字。
+                if len(waypoints) <= XINGGUANG_MAX_POINTS:
                     for point_x, point_y in waypoints:
                         viewer.draw_circle(point_x, point_y, radius=3, color=(240, 200, 85))
             self._draw_route_finish_overlay(pr, stale_preview=stale_preview)
@@ -11638,7 +11809,35 @@ class MainWindow(QMainWindow):
                 ),
                 # 用户 2026-11-30 裁定：田界越界只提醒、不拦截坐标生成。
                 boundary_policy="warn",
+                # 用户 2026-12-05 裁定：导出压缩后的直弦补算履带/割台出界，只提醒。
+                meters_per_pixel=self._export_meters_per_pixel(),
+                harvester=dict(self._effective_harvester_params() or {}),
             )
+            _envelope = dict(
+                (protocol_metadata or {}).get("machine_envelope") or {}
+            )
+            # 只有确实算出界时才留报告，避免上一次导出的标记被重复画出。
+            self._export_envelope_report = (
+                _envelope
+                if _envelope.get("checked") is True
+                and int(_envelope.get("violation_count") or 0) > 0
+                else None
+            )
+            if _envelope.get("checked") is not True:
+                self.log_panel.warn(
+                    "导出未补算履带/割台出界："
+                    f"{_envelope.get('reason') or '未知原因'}；"
+                    "请确认影像已配准且机具参数完整。"
+                )
+            elif int(_envelope.get("violation_count") or 0) > 0:
+                _shown = int(_envelope.get("violation_count") or 0)
+                self.log_panel.warn(
+                    f"履带/割台出界提醒（仅提示、不拦截导出）：导出直线上有 {_shown} 处"
+                    f"压出田界，合计约 {_envelope.get('outside_area_m2')} m²；"
+                    "已在画布用红圈标出，请确认是否接受该导出结果。"
+                )
+            else:
+                self.log_panel.info("导出直线履带/割台出界补算：无出界。")
             _boundary_violations = list(
                 ((protocol_metadata or {}).get("geometry") or {}).get(
                     "field_boundary_violations"
@@ -11727,6 +11926,10 @@ class MainWindow(QMainWindow):
             )
             if isinstance(preview, dict):
                 preview["manifest_path"] = os.path.abspath(os.fspath(manifest))
+            # 预览图层重绘之后再标出界位置，避免被 route 图层清掉。
+            self._draw_export_envelope_warnings(
+                getattr(self, "_export_envelope_report", None)
+            )
         return manifest_output_path, manifest
 
     @staticmethod
@@ -13025,7 +13228,7 @@ class MainWindow(QMainWindow):
                     and 0.0 <= float(pixel_y) <= float(display_h - 1)
                 ):
                     raise ValueError(
-                        "璺緞鎺у埗鐐硅秴鍑哄奖鍍忚寖鍥达紝绂佹浣跨敤浠垮皠澶栨帹鍧愭爣: "
+                        "路径控制点超出影像范围，禁止使用仿射外推坐标: "
                         f"segment={segment_index}, point={point_index}, "
                         f"pixel=({float(pixel_x):.3f},{float(pixel_y):.3f})"
                     )
@@ -14687,8 +14890,13 @@ class MainWindow(QMainWindow):
                     mask_processed=bool(getattr(self.state, 'mask_processed', False)),
                     auto_path_planned=bool(getattr(self.state, 'auto_path_planned', False)),
                 )
-                save_project_state(self._tif_path, self.state)
+                saved = save_project_state(self._tif_path, self.state)
                 wait_for_project_state_saves()
+                if not saved:
+                    # DECISION-025：退出时的保存被拒绝也要留下记录，不能静默丢数据。
+                    self._log.error(
+                        "退出时项目保存被拒绝：磁盘上的项目代数或修订号比当前会话更新"
+                    )
             except Exception:
                 pass
         self._state_timer.stop()
