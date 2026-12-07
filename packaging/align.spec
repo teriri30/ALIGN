@@ -93,21 +93,41 @@ for package in (
 # Rasterio/pyproj wheels and conda packages place GDAL/PROJ definitions in
 # different locations.  Copy whichever locations exist so the frozen app can
 # configure both libraries without relying on a user's Conda installation.
+#
+# PROJ database layout matters: rasterio 1.4+ ships a PROJ 9.6+ libproj that
+# refuses to open a proj.db with DATABASE.LAYOUT.VERSION.MINOR < 5, while a
+# conda "Library/share/proj" may still carry MINOR = 4.  Bundling the older
+# database makes every rasterio CRS lookup fail at run time ("EPSG code is
+# unknown") even though pyproj still works, so prefer rasterio's own proj_data
+# whenever it exists and only fall back to the conda trees when it does not.
 prefix = Path(sys.prefix)
 add_directory_if_present(prefix / "Library" / "share" / "gdal", "gdal_data")
 add_directory_if_present(prefix / "share" / "gdal", "gdal_data")
-add_directory_if_present(prefix / "Library" / "share" / "proj", "proj_data")
-add_directory_if_present(prefix / "share" / "proj", "proj_data")
 
+_rasterio_proj_data = None
 try:
-    import pyproj
+    import rasterio
 
-    add_directory_if_present(
-        Path(pyproj.__file__).resolve().parent / "proj_dir" / "share" / "proj",
-        "proj_data",
-    )
+    candidate = Path(rasterio.__file__).resolve().parent / "proj_data"
+    if (candidate / "proj.db").is_file():
+        _rasterio_proj_data = candidate
 except Exception:
-    pass
+    _rasterio_proj_data = None
+
+if _rasterio_proj_data is not None:
+    add_directory_if_present(_rasterio_proj_data, "proj_data")
+else:
+    add_directory_if_present(prefix / "Library" / "share" / "proj", "proj_data")
+    add_directory_if_present(prefix / "share" / "proj", "proj_data")
+    try:
+        import pyproj
+
+        add_directory_if_present(
+            Path(pyproj.__file__).resolve().parent / "proj_dir" / "share" / "proj",
+            "proj_data",
+        )
+    except Exception:
+        pass
 
 build_info = ROOT / "build_info.json"
 if build_info.is_file():

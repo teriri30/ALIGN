@@ -1408,3 +1408,12 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
   3. 自动推导成功后，若田界面积相对原值变化超过 `1%`，追加一条提示：作业线仍按旧田界生成，规划提示越界时请回第 5 步重新生成。**不改变 DECISION-086 的失效范围**（仍只失效路径，不清识别与掩膜）。
 - **影响**：冻结版不再出现第二个应用实例；自动推导后的失败信息从异常文本变为可执行指引。
 - **代码锚点**：`src/frozen_main.py`、`pyside6_app.main_window.MainWindow._finish_failed_task_completion`、`pyside6_app.main_window.MainWindow._on_derive_field_boundary`。
+
+## DECISION-089：冻结包以 rasterio 自带 proj_data 为准，CI 自检不得借用 runner 的 PROJ（2026-12-07）
+
+- **背景**：0.4.28 发行包下载后本机直接跑 `align.exe --self-test`，`[FAIL] rasterio EPSG:4326: The EPSG code is unknown. PROJ: proj_create_from_database: ...\_internal\proj_data\proj.db contains DATABASE.LAYOUT.VERSION.MINOR = 4 whereas a number >= 5 is expected`；`[OK] pyproj EPSG:4326`。同一 exe 在把 `PROJ_DATA` 指到 `site-packages/rasterio/proj_data`（MINOR=5）后自检全绿。说明包内 `_internal/proj_data` 来自 conda/pyproj（MINOR=4），与包内 rasterio 1.4 的 libproj（要求 >=5）不配套；CI 的 self-test 之所以绿，是因为 workflow 早先把 `PROJ_DATA` 设成 runner 的 rasterio 目录并写进 `GITHUB_ENV`，自检继承了外部 PROJ，没验到包内数据。
+- **决策**：
+  1. `packaging/align.spec` 优先把 `site-packages/rasterio/proj_data`（含 `proj.db`）作为 `proj_data` 打进包；只有它不存在时才回退 conda `Library/share/proj`、`share/proj`、`pyproj/proj_dir/share/proj`。
+  2. `build-release.yml` 的 Frozen bundle self-test 先 `Remove-Item Env:PROJ_DATA`、`Env:PROJ_LIB` 再执行，确保自检只用包内数据。
+- **影响**：发行包在无外部 PROJ 环境的机器上也能解析 EPSG；CI 若再出现包内库里版本错配，会在构建阶段直接红，而不是等用户报错。
+- **代码锚点**：`packaging/align.spec`、`.github/workflows/build-release.yml`。

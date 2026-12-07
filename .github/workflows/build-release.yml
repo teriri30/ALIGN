@@ -72,7 +72,13 @@ jobs:
         run: python -m PyInstaller packaging/align.spec --noconfirm --clean
       - name: Frozen bundle self-test
         shell: pwsh
-        run: dist/align/align.exe --self-test
+        # 清掉 workflow 里为编译期设置的 PROJ_DATA，让自检真正用包内 proj_data：
+        # 否则 CI 会借用 runner 的 PROJ 库通过，而用户机器上包内 proj.db 版本
+        # 不匹配（LAYOUT.MINOR=4 < 5）时会直接失败。
+        run: |
+          Remove-Item Env:PROJ_DATA -ErrorAction SilentlyContinue
+          Remove-Item Env:PROJ_LIB -ErrorAction SilentlyContinue
+          dist/align/align.exe --self-test
       - name: Package and checksum
         id: package
         shell: pwsh

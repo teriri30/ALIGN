@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.29 - 2026-12-07
+
+### 修复
+- **发行包内置 PROJ 数据库版本不匹配，导致 rasterio 的 CRS 查询整体失败**（DECISION-089）：v0.4.27/v0.4.28 的冻结包把 conda/pyproj 的 `proj.db`（`DATABASE.LAYOUT.VERSION.MINOR = 4`）打进 `_internal/proj_data`，而包内 rasterio 1.4 的 libproj 要求 `>= 5`，在没有外部 `PROJ_DATA` 的机器上 `CRS.from_epsg(4326)` 直接报 `EPSG code is unknown`。实测 0.4.28 发行包本机 `--self-test` 就是 FAIL（pyproj 那项 OK，rasterio 项 FAIL）；把 `PROJ_DATA` 指到 rasterio 自带的 `proj_data` 后自检全绿，定位到数据源而非代码。`packaging/align.spec` 改为优先打包 rasterio 自带的 `proj_data`（存在 `proj.db` 时），缺失才回退 conda/pyproj 的目录。
+- **CI 自检不再借用 runner 的 PROJ**：`build-release.yml` 的 Frozen bundle self-test 先清掉 `PROJ_DATA`/`PROJ_LIB` 再跑，否则 CI 永远绿、用户一跑就红。
+
 ## 0.4.28 - 2026-12-07
 
 ### 修复
