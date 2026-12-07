@@ -62,6 +62,8 @@
 - `mask_result.diagnostics.profile_gate_basis` 必须为 `run_edge_midpoints`：相邻剖面行带的局部占用门控按 profile run 边界中点分隔，避免宽等距块吞并旁侧四行带的中心线。
 - 当前 `mask_result.diagnostics.algorithm_version` 为 `21`。版本 20 及更早的 `mask_processed`/`mask_result` 不包含粘连带瓶颈切割契约：宽度在 `adhesion_split_min_width_m`（默认 1.35 m）至 `adhesion_split_max_width_m`（默认 2.6 m）之间的疑似合并剖面 run，只有在距离变换宽度包络鞍点/平台比 ≤ `adhesion_split_dist_ratio`（默认 0.90）且切口两侧各自落在 `adhesion_split_min_half_m`（默认 0.45 m）与 `adhesion_split_max_child_m`（默认 1.5 m）之间时，才在鞍点处一分为二；未触发 run 必须逐位保留，正常案例不得改变行带几何；诊断记录于 `mask_result.diagnostics.adhesion_split`。版本 18 及更早的 `mask_processed`/`mask_result` 不包含行向估计近平分决胜契约与重建退化门槛：top1 与 top2 行向候选得分差低于 `angle_tiebreak_margin_ratio`（默认 0.05）时必须取前 4 个角度家族做 ±1.5°（步长 0.5°）横剖扫描，以宽度在 0.25–4.0 m 的“组合条带数”比较，仅当挑战家族领先 ≥ max(2, 当前家族 25%) 时才允许切换行向；候选带数 ≥8 而重建带数不足 40% 候选的退化重建必须显式失败（`种植带重建疑似退化`），不得静默输出塌陷几何。版本 17 及更早的 `mask_processed`/`mask_result` 还不包含分离种植区域多候选行向估计契约：全局 PCA 与主要连通轮廓内部主轴必须共同作为候选，再由横向投影周期性评分选择最终行向，区域质心连线不得主导行向。旧缓存恢复必须使掩膜处理和下游路径失效，不得仅因源影像、模型及数组形状相同而复用。
 - 田块圈选同时定义三个不同边界：`mask_raw` 的推理/分析上下文可在圈外保留受控缓冲，供行向与宽窄带重构；前台叠加图层必须只显示原圈选内的副本，绝不能原地裁剪 `mask_raw`；行带轮廓、中心线、`processed_mask`、`planning_support_mask` 与规划路径必须按原圈选边界裁回，圈外分析像素不得成为作业范围。
+- 田块边界来源必须显式记录（DECISION-083/086）：`field_polygon_source` 为 `user_drawn`/`cli`/`gui` 之一表示人工圈选，`auto_recognized_field_surface` 表示由识别田面（作物 ∪ 田头）推导，`auto_work_line_envelope` 表示仅有作业线时的退化推导。自动边界同样参与 provenance 指纹与导出校验，不得与人工边界混用；来源变化必须使路径阶段失效并要求重跑 `plan`。自动边界必须裁剪到影像有效区域（`rasterio.dataset_mask`），边界点不得落在 nodata 内。
+- **田头也是作物**：自动边界的基底必须包含 `headland_mask`（`derive_field_boundary(..., field_mask=processed ∪ headland)`）。只用作业线包络会把田头作物切在边界外（整田 `4.12 田4 12m` 实测 `22.9 m²` / `17.1%`）。默认缓冲为 `0.0 m`：`+1.1 m` 即压上田埂草带、`+3.0 m` 落到田埂外土路。
 - 田块边界必须是一个简单环（`field-boundary-geometry-v1`）。在闭合顶点上重复点击会在首点附近追加顶点，使环自相交；此时所有 shapely 判定都返回无效，中心线田界门禁会把**每一条**候选线判为越界，界面最终只显示"无有效中心线"。因此 `row_geometry.field_polygon_local` 统一经 `sanitize_field_polygon` 修复：连续重复顶点直接去除，自相交环用 `make_valid` 取最大连通多边形，**且仅当被丢弃面积不超过 2%（`FIELD_BOUNDARY_REPAIR_MAX_DROPPED_RATIO`）时才接受**。真实交叉（画成"8"字）会丢掉田块的真实部分，必须拒绝并让用户重画，不得猜测哪一瓣才是本意。修复结果写入 `layout.field_boundary_geometry`（`repaired`、`reason`、`dropped_area_ratio`、`duplicate_vertex_count`），并在圈选、缓存恢复、生成作业线三处写入日志。无法修复时 `layout.centerline_hard_reasons` 必须写明是田块边界几何问题，不得报成"作业线在田界外"。
 
 这些数组与处理后主体保存在同一个原子 NPZ 产物中；项目 JSON 只保存轻量元数据。
@@ -98,7 +100,9 @@
 - `turn`：满足策略几何和最小转弯半径的前进转弯段。
 - `turn_reverse` / `turn_aux`：包含倒车或辅助折返动作的转弯段。
 - `track_outside_field_pct`：履带扫掠超出田块硬边界的比例。
-- `track_outside_support_pct`：履带扫掠离开语义支撑区的比例，不能替代田界指标。
+- `track_outside_support_pct`：履带扫掠离开语义支撑区的比例（全段口径），不能替代田界指标。
+- `track_outside_support_work_pct` / `track_outside_support_turn_pct`（DECISION-084）：按 `segment_types` 分列的作业段 / 田头转弯段口径；作业段计数为 0 时返回 `None`，退回全段口径（失败关闭）。
+- **语义支撑区指标默认不参与合格判定**（DECISION-087）：`track_outside_support_policy` 默认 `report_only`，超限只写 `warnings`；设 `hard_gate` 才恢复作业段门禁。支撑区不含行间裸土，而履带本来就该走行间，该指标不能当作拦截线。
 - `track_uncertain_overlap_pct`：履带扫掠经过未确认残差的比例，仅在提供该图层时有效。
 - `track_forbidden_overlap_pct`：履带扫掠进入人工确认禁行区的比例，仅在提供该图层时有效。
 - `machine_outside_field_pct`：二维刚体模型中机身平面包络扫掠越出田块硬边界的比例，与履带接地越界率分别统计。
@@ -106,14 +110,16 @@
 - `footprint_model=planar_rigid_footprint_v2`：路径点表示 `track_contact_center`；左右履带由宽度、中心距和接地长度构成有向矩形。割刀由横向有效割幅线段表示，其纵向位置来自实测 `cutter_forward_offset_m`。演示和验证调用同一几何定义；`cutter_visual` 仅用于 UI 中显示有厚度的割台外观，不参与覆盖率、碾压率或足迹校验。土壤压实、打滑、坡度、悬挂、惯性、GNSS 天线偏移和完整车身外廓可作为扩展评价因素。
 - `rolling_body_pct`：履带扫掠与 `processed_mask` 主体重叠面积 / 主体作物面积。
 - `rolling_headland_pct`：履带扫掠与 `headland_mask` 重叠面积 / 田头作物面积；缺少田头层时为 `null`。
-- `rolling_canopy_pct`：履带扫掠与 `processed_mask | headland_mask` 去重并集的重叠面积 / 全部已确认作物面积；作为界面和论文中的“预计碾压率”，不得加入农业价值权重。
+- `rolling_canopy_pct`：履带扫掠与 `processed_mask | headland_mask` 去重并集的重叠面积 / 全部已确认作物面积；**仅为理论参考值**，依赖当期冠层掩膜面积，不同时期不可比，不得作为正式评价、论文指标、接受判据或结论依据，也不得加入农业价值权重。
 - `physical_crop_rolling_area_m2`：履带扫掠压过的全部已确认作物物理面积。
-- `agronomic_damage_cost_m2`：`track_body_overlap_area_m2 + headland_damage_weight * track_headland_overlap_area_m2`；仅用于报告和论文对照，不参与转弯策略选择，不得称为碾压率。
+- `agronomic_damage_cost_m2`：`track_body_overlap_area_m2 + headland_damage_weight * track_headland_overlap_area_m2`；**仅为理论参考值**，不得进入正式论文指标、表格、图或结论，不参与转弯策略选择，不得称为碾压率。
 - `headland_damage_weight`：田头单位物理碾压面积相对主体的规划权重，范围 `(0,1]`，无田间标定时必须使用 `1.0`。
 - `rolling_core_pct`：履带扫掠与作物核心区重叠面积 / 作物核心区总面积；只作为详细风险指标。
 - `track_core_overlap_pct`：履带扫掠中落在作物核心区的面积 / 履带总扫掠面积；始终保留为理论指标，不得称为预计碾压率。当前 `track_core_overlap_policy=report_only`，该指标不参与路径有效性和导出阻断；只有显式设置 `hard_gate` 才恢复阈值阻断。
 
 碾压模型只使用左右履带矩形扫掠，不把机身或割刀计入碾压。割刀线只参与主体作物掩膜几何覆盖率。当前路径按选定转弯实现生成并执行硬约束校验，不做转弯候选排序；田头碾压及田头加权农业损伤只作报告，不得影响转弯策略。`rolling_crop_pct` 已废止，不得导出或作为兼容别名继续产生第二种“碾压率”定义。无掩膜区域不得仅凭分割结果自动视为确认无作物道路。
+
+**理论碾压类指标统一口径（2026-12-05 用户裁定）**：`rolling_body_pct`、`rolling_headland_pct`、`rolling_canopy_pct`、`rolling_core_pct`、`track_core_overlap_pct`、`physical_crop_rolling_area_m2`、`track_rolling_visit_once_area_m2`、`track_rolling_visit_twice_or_more_area_m2`、`headland_turn_track_overlap_area_m2`、`turn_cost_m2`、`agronomic_damage_cost_m2` 以及逐段 `track_body_overlap_area_m2`/`track_headland_overlap_area_m2` 全部是**理论参考值**：它们依赖当期冠层掩膜面积，不同时期不可比，只能作参考显示，不得作为正式评价、论文指标、表格、图、接受判据或结论依据。字段本身保留在后端校验产物与数据契约中以兼容既有缓存；论文实验导出把它们隔离在 `reference_only_metrics` 中，正式 CSV/表格/图不含这些指标。
 
 - `work_line_mode=footprint_optimized`时，`requested_work_line_mode`记录请求模式，`work_line_mode`记录实际执行模式。成功结果必须同时包含`optimization_complete=true`、`footprint_optimization_scope=centerline_anchored_lateral_search`、相等且大于零的`baseline_pass_count/optimized_pass_count`，以及逐线横移和目标代价诊断；不完整或无改进时如实回退为`band_centerline_with_footprint_validation`。
 - 横向优化保留完整基准/优化工作线足迹关键指标摘要。显式请求 `footprint_optimized` 时，正式比较必须使用与最终完整路径验证相同的 `detected_mask`、`planned_mask`、规划支撑、不确定区和确认禁行区证据；桌面默认使用 `band_centerline_with_footprint_validation`，不隐式执行低碾压基准/优化比较。核心重叠、碾压率和覆盖率始终保留作结果字段；`footprint_metric_policy=report_only` 时不因其数值阻断路径或导出。田界越界、语义支撑区、不确定区和确认禁行区仍按当前策略处理；任一关键指标缺失、非有限或其他硬安全条件失败仍必须保留失败原因。

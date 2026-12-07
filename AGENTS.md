@@ -26,9 +26,9 @@ Git Bash / Hermes 环境使用 `bash scripts/test.sh -q`，脚本会清理继承
 - 论文主线为 UAV + YOLO11-seg + 宽窄行中心线对齐；关键组件包括 YOLO11-seg、SAHI 和 TIF 地理参考。
 - `mask_processor.py`：PCA+FFT 两阶段方向检测与掩膜正则化，处理碎片聚合、黏连切割和断裂修复。
 - `row_geometry.py`：`BandInstance`/`Corridor` 及行带排序配对、宽/窄行分类、中心线平滑和通行宽度建模。
-- `footprint_planner.py`：履带足迹几何模型参数为 `track_width=0.40m`、`track_gauge=1.60m`、`cutter_width=2.15m`、`wheelbase=1.80m`、`turn_radius=0.90m`；模型名为 `planar_rigid_footprint_v2`。
+- `footprint_planner.py`：履带足迹几何模型为 `planar_rigid_footprint_v2`。机具参数（履带宽、轨距、割幅、割刀前悬、轴距、转弯半径）是可自定义量，以界面/配置为准，当前配置为 `track_width=0.35m`、`track_gauge=1.30m`、`cutter_width=2.00m`、`cutter_forward_offset=1.35m`、`wheelbase=1.80m`、`turn_radius=0.90m`；不得把某一套数值当成唯一真值。
 - `path_planner.py`：Bow、Semicircle、Pear、Fishtail 四类转弯策略，Gaussian kernel 路径平滑，使用 `pyproj` 导出 WGS84；`path_planner.py` 同时处理田块边界/田头通行廊道，`inference.py` 使用 YOLO11 + SAHI。
-- 履带碾压评价是基于足迹几何模型的理论估算，包括理论碾压率、重复碾压率和田头转弯碾压面积；没有真实田间记录时，不得表述为实测作物损伤、产量影响或已完成田间验证。
+- 履带碾压评价是基于足迹几何模型的理论估算，包括理论碾压率、重复碾压率和田头转弯碾压面积；没有真实田间记录时，不得表述为实测作物损伤、产量影响或已完成田间验证。理论碾压类指标依赖当期冠层掩膜面积，不同时期不可比，**只能作为参考值**，不得作为正式评价、论文指标、接受判据或结论依据（2026-12-05 用户裁定）。
 
 # 路径规划不变量
 

@@ -341,6 +341,12 @@
 - 代码锚点：`path_planner._contour_order_work_lines`、`path_planner._build_contour_connector_anchors`、`path_planner._connect_work_lines`、`path_planner._generate_uniform_zone_lines`、`path_planner._align_short_turn_anchors`、`path_planner._select_turn_strategy`、`pyside6_app.panels.TaskPanel`。
 - 测试锚点：`tests/test_contour_strategy.py`。
 - 允许的变更方式：可用带人工核验田界、作业线端点和实机转弯轨迹的样本调整端点证据阈值或几何容差；不得移除中心线证据、最小半径、共享田头线诊断、正式足迹验证或失败关闭。
+- **v18（2026-12-07 修订）**：共享田头墙按「田界内可达位置 − 弧摆出余量」自适应剪短。
+  1. 套圈连接弧在墙外还要沿主方向摆出约一个最小转弯半径，因此墙投影不得越过「该侧每条作业线端点沿主方向射到田界的最紧可达位置 − `contour_wall_clearance_m`」。余量默认取 `min_turn_radius_m`，可用 `contour_wall_clearance_m` 显式覆盖。
+  2. 墙**不得缩到作物端点包络以内**——作业线是作物证据，不得为迁就田界而缩短。端点已贴田界、无空间可收时保持原墙位置，只在诊断中记录 `wall_clearance_insufficient_sides`，由下游路径校验如实报告弧线越界，不新增静默回退。
+  3. 诊断必须记录 `wall_clearance_m`、`wall_boundary_limit_px`、`wall_clamped_sides`、`wall_clearance_insufficient_sides`。墙被收到端点本身时，端点补偿按实际距离计算，原有「补偿不得超过 `contour_max_endpoint_extension_m`」上限不变。
+  4. 风险变化：v17 允许墙按固定外延放置，弧线可能探出田界数厘米并由下游校验报 `turn segment leaves field boundary`；v18 把这类越界前移到墙构造阶段消除。v18 不放宽最小半径、田界、禁行区或正式足迹校验，失败关闭与诊断要求不变。
+  5. 原因：整田 `4.12 田4 12m` 实测显示，高侧田头影像缺数据使田界局部内凹，固定外延的墙让连接弧探出田界 `0.05–0.08 m`；按可用空间把高侧墙内收 `0.11 m` 后，越界转弯由 3 个降为 0 个，连接器数量仍为 14、路径总长由 `1088.6 m` 变为 `1087.0 m`（14 个连接器各收 `0.11 m`），履带越界率由 `1.38%` 变为 `1.3%`。
 
 <!-- DECISION-016: nested contour ordering remains centerline-anchored and fail-closed. -->
 <!-- DECISION-016 v3: outside-pair ordering shares headland walls and supports a center single. -->
@@ -560,7 +566,7 @@
 
 - 日期：2026-10-13
 - 背景：交底书 S3 承诺"对粘连较严重、剖面仍连通的相邻行带，可进一步采用沿法向的线性结构元执行定向开运算以断开细桥接，并以距离变换分析粘连体的宽度瓶颈，将距离值低的位置切开"。此前主流程只有横向占据剖面分离；旧版 `mask_processor.cut_adhesions`（定向开运算 + 全局距离变换 0.3×max 切割）会整体侵蚀所有带宽，只能留在兼容回退层。六个真实案例缓存中不存在真实两带合并（疑似宽块均为等距区或"带+窄附件"结构），用合成粘连桥完成能力验证。
-- 决策：在 `row_geometry.regularize_crop_mask` 主流程内新增局部、按需的瓶颈切割 `_split_adhesion_runs`：只对宽度在 [1.35, 2.6] m 的疑似合并剖面 run，用距离变换宽度包络找鞍点，满足全部条件才在鞍点处按 0.06 m 切口一分为二；未触发 run 逐位保留。报告挂载于 `mask_result.diagnostics.adhesion_split`。
+- 决策：在 `row_geometry.regularize_crop_mask` 主流程内新增局部、按需的瓶颈切割 `_split_adhesion_runs`：只对宽度在 [1.35, 2.6] m 的疑似合并剖面 run，用距离变换宽度包络找鞍点，满足全部条件才在鞍点两侧各让出约 0.06 m（`cut_px=max(1, round(0.06/work_mpp))`，切口总宽约 0.12 m）一分为二；未触发 run 逐位保留。报告挂载于 `mask_result.diagnostics.adhesion_split`。
 - 不变量：
   1. 三层保护必须同时生效且可配置：宽度窗 [1.35, 2.6] m、鞍点/平台比 ≤ 0.90（默认）、切口两侧各 ∈ [0.45, 1.5] m；不得为切割调整 `profile_threshold` 或绕过保护条件。
   2. 未触发 run 与正常案例必须逐位零改动（六案例安全对照逐位一致；合成粘连桥 19→20 带恢复）。
@@ -1299,3 +1305,96 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
 - **语义**：引导只定位软件内的下一步，不绕过任务状态、不放宽几何/协议/禁行区硬校验。完成目标步骤后，引导随状态刷新消失或更新到下一缺口；识别、掩膜处理、规划运行中不显示普通步骤引导。
 - **代码锚点**：`pyside6_app.task_state.build_task_guidance`、`pyside6_app.panels.TaskPanel.show_task_guidance`、`TaskPanel._jump_to_guidance`、`TaskPanel._sync_task_guidance`。
 - **测试锚点**：`tests/test_align_logic.py::test_task_guidance_builds_numbered_click_path_to_first_missing_step`、`test_task_panel_persistent_guidance_jumps_to_blocking_card`。
+
+## DECISION-081：报告类行为统一口径——理论值只作参考、几何不符只提醒、数据不成立必须失败（2026-12-05）
+
+- **背景**：审计发现四类行为口径不一致：论文实验把理论碾压指标写进正式指标表；导出把转弯压缩成直弦后不再重算履带/割台出界；尺寸不符的不确定/禁行掩膜被静默当成“没有该区域”；项目缓存写入被拒绝时界面仍提示保存成功。用户裁定（原话）：「不同时期的水稻灌层面积不一样，不能简单的就去评估了，只能作为一个参考」「不要理论碾压」「路径超出圈选范围时弹出一个提示，并且在画布上提醒用户即可，用户选择是否接受结果」「如果是实际存在的问题，我觉得有必要修，如果是不必要的只是为了安全性考量的，我觉得纯是想多了」。
+- **决策**：
+  1. **理论碾压只作参考**：`rolling_*_pct`、`track_core_overlap_pct`、`physical_crop_rolling_area_m2`、`track_rolling_visit_*`、`headland_turn_track_overlap_area_m2`、`turn_cost_m2`、`agronomic_damage_cost_m2` 及逐段 `track_body_overlap_area_m2`/`track_headland_overlap_area_m2` 不得进入正式指标、CSV、表格、图、接受判据或结论。`paper_experiments` 把它们隔离到记录的 `reference_only_metrics`，导出层（长表、宽表、分段表、指标图）一律过滤；后端校验产物与数据契约字段保留以兼容既有缓存。
+  2. **导出补算履带/割台出界只提醒**：`export_machine_compatibility_path` 在压缩后的导出坐标上调用 `assess_machine_envelope_outside_field`，结果写入清单 `machine_envelope`；桌面端传比例尺与机具参数，存在违规时日志面板提醒并在 `export_outside_field` 图层用红圈标出位置，不拦截导出。比例尺、机具参数或田界缺失时必须写明 `checked=False` 与原因，不得当成“没有出界”。
+  3. **掩膜尺寸不符 fail-closed**：`footprint_planner.validate_footprints` 收到尺寸与规划栅格不一致的 `uncertain_mask`/`forbidden_mask` 时抛 `ValueError`，不再静默按“没有该区域”处理。
+  4. **保存失败必须可见**：项目缓存写入被拒绝（磁盘项目代数/修订号更新）或抛异常时，自动保存经 `project_save_failed` 信号提示，手动保存与退出保存检查 `save_project_state()` 返回值并报错；历史与最近状态必须同一次保存都成功。恢复缓存时项目代数取磁盘与当前的最大值，避免新会话持续被拒绝。
+- **不变量**：理论值不得成为结论或判据；几何不符只提醒并留痕，不静默放行也不硬拦截；数据本身不成立（掩膜尺寸不符、写入被拒）必须显式失败；清单与缓存的溯源字段不得删除。
+- **代码锚点**：`paper_experiments.split_reference_only_metrics`、`paper_experiments._wide_rows`、`path_planner.assess_machine_envelope_outside_field`、`path_planner.export_machine_compatibility_path`、`footprint_planner.validate_footprints`、`cache.save_project_state`、`pyside6_app.main_window.MainWindow._draw_export_envelope_warnings`。
+- **测试锚点**：`tests/test_paper_experiments.py::test_theoretical_rolling_metrics_are_reference_only`、`tests/test_machine_compat_export.py::test_export_envelope_report_flags_tracks_and_cutter_outside_the_field`、`tests/test_machine_compat_export.py::test_export_envelope_report_never_silently_claims_no_violation`、`tests/test_align_logic.py::test_validate_footprints_rejects_a_mismatched_forbidden_mask`、`tests/test_system_history.py`（项目代数恢复与拒绝写入可见性）。
+- **允许的变更方式**：新增理论指标必须先归入参考集合；改变“只提醒/必须失败”的分级需同时更新本决策正文、代码锚点与对应不变量测试。
+
+## DECISION-082：路径阶段运行时键与语义掩膜只有一个构造来源（2026-12-05）
+
+- **背景**：用内置影像跑真实全链（`run-batch`，`--full-frame`，真实用户配置）后，真实 GUI `CacheRestoreWorker` 在磁盘已有 `auto_path_planned=True`、22 段路径的情况下仍返回 `path_cache_valid=False`、消息「路径缓存失效: path input fingerprint does not match」。逐键对比记录侧与恢复侧输入后确认三处不同源：
+  1. 恢复侧 `path_config` 只补 `min_turn_radius_m`、`turn_strategy`、`forbidden_mask_confirmed`，缺 `include_route_finish_extension`、`route_order`、`selected_centerline_ids`；
+  2. 恢复侧语义掩膜没有推导 `planning_support_mask`/`neutral_support_mask`（缓存层里只有 `headland_mask`、`uncertain_residual_mask`），指纹等于空值哈希；
+  3. 导出校验侧把 `selected_centerline_ids` 限定为 `selection_origin == "operator"`，而生成作业线时默认全选（`default_all`）已把 id 写进状态、规划记录也会写入该键，于是默认流程下导出校验必然少一键。
+  同一份支撑层推导在 `row_geometry`、`pyside6_app.main_window`、`align_cli` 各写了一份，`CacheRestoreWorker` 直接漏掉——这是「同一口径多处复制」导致的真实缺陷，不是理论风险。
+- **决策**：
+  1. **运行时键单一构造器**：`pyside6_app.workers.desktop_path_planning_runtime_config` 是桌面路径运行时键的唯一来源，规划记录、导出校验、项目重开三个消费点都调用它；`MainWindow._desktop_path_planning_runtime_config` 退化为薄封装。`selected_centerline_ids` 只要状态里有 id 就写入，不再按 `selection_origin` 过滤。命令层（`align_cli._path_planning_runtime`）与一致性校验脚本（`scripts/verify_cli_gui_parity.py`）也直接调用这一份，不得各自再拼一份键。
+  2. **人工标定线替换表单一重建**：`pyside6_app.workers.restore_operator_overrides(tif_path, with_report=...)` 是标定线替换表的唯一重建入口，界面恢复、命令层与一致性脚本共用；读不到或已失效时返回空表（fail-safe），与界面行为一致。
+  3. **语义掩膜单一推导**：`row_geometry.derive_support_masks(processed_mask, headland_mask, uncertain_residual_mask)` 是规划支撑层与中性支撑层的唯一推导，掩膜管线、界面恢复、命令层、项目重开共用；缺任一层时不得伪造指纹。
+  4. **项目重开不得因键不同源而丢路径**：同一项目重开后 `path_cache_valid` 必须与磁盘证据一致；输入真的变了（选择、田块、机具、掩膜）才允许判失效并要求重跑 `plan`。命令层规划的项目在界面重开、界面规划的项目用命令层导出，同样适用这一条。
+  5. **命令层对无投影影像给出干净门禁**：`Ctx._build_geo` 在缺 CRS、缺有效仿射或变换失败时只记录 `geo_error`，`load-image` 以门禁失败退出，不抛 pyproj 堆栈。
+- **代码锚点**：`row_geometry.derive_support_masks`、`pyside6_app.workers.desktop_path_planning_runtime_config`、`pyside6_app.workers.restore_operator_overrides`、`pyside6_app.workers.CacheRestoreWorker`、`pyside6_app.main_window.MainWindow._desktop_path_planning_runtime_config`、`align_cli._path_planning_runtime`、`align_cli._attach_processed_mask`、`align_cli.Ctx._build_geo`、`scripts/verify_cli_gui_parity.py`。
+- **测试锚点**：`tests/test_worker_path_contract.py::test_desktop_runtime_config_is_shared_by_plan_export_and_restore`、`tests/test_worker_path_contract.py::test_desktop_runtime_config_keeps_default_all_selection_ids`、`tests/test_worker_path_contract.py::test_support_masks_have_one_derivation`、`tests/test_worker_path_contract.py::test_restore_worker_rebuilds_the_same_path_inputs`、`tests/test_align_cli_contract.py::test_cli_load_image_without_crs_fails_closed`。
+- **允许的变更方式**：新增运行时键必须加进 `desktop_path_planning_runtime_config` 并让所有消费点继续共用；新增语义掩膜层必须经 `derive_support_masks` 推导；标定线相关口径只改 `restore_operator_overrides`。禁止在任一消费点单独补键、单独推导掩膜或单独重建标定线替换表。
+
+
+## DECISION-083：田块边界可由作业线自动推导，圈选不再是必做项（2026-12-07）
+
+- **背景**：用户裁定圈选地块不是必做项（原话：「也可以，那圈选地块不是必做项了」），并澄清正射影像的黑色区域是采集缺失（原话：「黑色部分是正射影像缺失的部分，虽然也在田头，但是因为采集原因缺失了一点，如果没有数据那延伸可以自适应剪短」）。此前 `run-batch` 在未给田界时默认 `--full-frame`，把 nodata 当成田块，属于假通过；整田 `4.12 田4 12m` 实测确认 `fullframe` 越界为 0 但不可采用。
+- **决策**：
+  1. **边界来源有两种**：人工圈选（`user_drawn`/`gui`/`cli`）与自动推导（`auto_recognized_field_surface` / `auto_work_line_envelope`），必须写入 `field_polygon_source` 并进入 provenance，不得静默替换。
+  2. **自动边界 = 识别田面（作物 ∪ 田头）外包络 + 缓冲（默认 `0.0 m`）**，在主方向坐标系中按轴向/法向外扩；随后**裁剪到影像有效区域**（`rasterio.dataset_mask`），边界点不得落在 nodata 内。
+     - **田头也是作物**：基底必须包含 `headland_mask`。整田 `4.12 田4 12m` 实测，只用作业线包络会把 `22.9 m²`（`17.1%`）田头掩膜切在边界外（用户 2026-12-07 原话：「明显上部分有部分作物（田头部分）在黄圈外，我觉得不合理，田头也是作物」）。
+     - **默认缓冲改为 `0.0 m`**：基底已经是识别到的田面外缘。整田渲染显示 `+1.1 m` 就压上田埂草带、`+3.0 m` 落到田埂外土路，把田埂算进田块会削弱越界检测；需要余量时用 `--buffer-m` 显式指定。
+  3. **无数据处是「局部剪短」而非「整边收缩」**：缓冲按设定值统一外扩，由有效区域裁剪只剪掉当地没有影像的那一段；不得因为某一处缺口把整条边收缩到最紧处。整田实测对比：按最紧处整边收缩时履带越界率 `3.4%`，改为局部裁剪后 `1.3%`。
+  4. **各侧可用空间只作诊断**：`available_space_m` 记录四侧从作业线包络到有效区域边界的距离（轴向取最小值、法向取 p10），供界面提示，不参与边界收缩。
+  5. **自动边界只失效路径阶段**：`derive-field` 只调用 `_invalidate_from(state, "path")`，不重跑识别与掩膜；`run-batch` 未给 `--field-polygon` 时，识别阶段仍用整幅影像，作业线生成后改用自动边界。
+  6. **失败关闭不变**：无作业线、`mpp` 无效、无有效区域或推导结果不可用时门禁失败并要求手动圈选，不得退回整幅影像。
+- **风险变化**：边界不再由人工确认，自动边界可能把邻田、树或缺口边缘误纳入或漏掉真实田块。风险由三处兜底：边界在画布显示且可编辑、可用空间诊断如实记录、导出继续 fail-closed。
+- **代码锚点**：`field_boundary.derive_field_boundary`、`field_boundary._mask_envelope`、`align_cli.do_derive_field`、`align_cli._valid_area_mask`、`align_cli.run_batch`、`pyside6_app.main_window.MainWindow._on_derive_field_boundary`、`pyside6_app.panels.TaskRow.secondary_action_clicked`。
+- **测试锚点**：`tests/test_field_boundary.py`。
+- **允许的变更方式**：可用带人工核验田界与作业线的整田样本调整缓冲宽度或统计口径，但必须保持「裁剪到有效区域」「来源写入 provenance」「失败关闭」三条不变。
+
+## DECISION-084：语义支撑区指标按作业段/田头转弯段分列（2026-12-07）
+
+- **背景**：用户裁定（原话）：「套圈时机器本来就要在田头土路上转弯，这个数把田头转弯段也算进去了。我建议：只对作业段统计，田头转弯段降级为提示。」整田 `4.12 田4 12m` 上全段口径为 `50.9%`。
+- **决策**：
+  1. `validate_footprints` 按 `segment_types` 分列：`track_outside_support_work_pct`（作业段）与 `track_outside_support_turn_pct`（`segment_type.startswith("turn")`）。
+  2. **门禁只看作业段**；田头转弯段超限只写 `warnings`，不影响合格判定。
+  3. **失败关闭**：作业段计数为 0 时指标返回 `None`，门禁退回全段口径，不得产生假 `0%`。
+- **实测**：整田 `4.12 田4 12m` 作业段 `53.4%`、转弯段 `37.8%`。**作业段反而更高**：对行收获的履带本来就该走行间裸土，而支撑区只含作物 ∪ 田头 ∪ 不确定残差，行间土不在其中。该指标当前会把「正常对行」判成不合格，门禁意义存疑，见 DECISION-087。
+- **代码锚点**：`footprint_planner.evaluate_footprint`、`footprint_planner.assess_footprint_hard_constraints`、`path_planner.validate_path`。
+- **测试锚点**：`tests/test_planar_footprint.py`（`test_support_gate_only_counts_work_segments`、`test_support_gate_falls_back_when_no_work_segment_metric`）。
+
+## DECISION-085：验证阈值的显式配置优先于研究档位默认值（2026-12-07）
+
+- **背景**：真实配置写的是 `max_track_outside_field_pct = 2.0`，但 `validation_profile = field_trial` 的硬编码档位把它静默压成 `1.0`，配置项形同虚设；整田实测 `1.3%` 因此被判 `valid=False`。
+- **决策**：
+  1. `research` / `field_trial` 档位：**显式配置值优先**，未配置才用档位默认值。
+  2. `machine_candidate` 档位**仍由档位固定**（受 DECISION-011「整机包络阈值固定 0%」约束），不接受放宽。
+  3. `footprint_planner.assess_footprint_hard_constraints` 与 `path_planner.validate_path` **必须共用同一解析函数** `_resolve_rate_limit`，不得各算各的。
+- **代码锚点**：`footprint_planner._resolve_rate_limit`、`path_planner.validate_path`。
+- **测试锚点**：`tests/test_planar_footprint.py::test_explicit_config_limit_overrides_research_profile_defaults`。
+
+## DECISION-086：界面提供「自动推导边界」按钮（2026-12-07）
+
+- **背景**：用户明确要求（原话）：「GUI 要不要加「自动推导边界」按钮——现在只有命令行有（derive-field），界面还没接。加」
+- **决策**：
+  1. 田块圈选行新增并列按钮「自动推导」，并在「工具」菜单提供同名入口；**不替代人工圈选**。
+  2. 推导口径与 CLI `derive-field` 完全一致（同一 `derive_field_boundary`、同一有效区域裁剪、同一来源写入）。
+  3. 自动推导**只失效路径阶段**；识别与掩膜是推导的输入，不得被清掉。
+  4. 前置条件不足（无影像 / 无掩膜 / 无作业线）时按钮就地提示原因，不静默失败。
+  5. `field_polygon_source` / `field_polygon_prompted` / `field_boundary_diagnostics` 进入 `AppState` 字段、系统快照与项目缓存，避免重开项目后 provenance 丢来源。
+- **代码锚点**：`pyside6_app.panels.TaskRow`、`pyside6_app.panels.TaskPanel._on_task_secondary_action`、`pyside6_app.main_window.MainWindow._on_derive_field_boundary`、`state.AppState`、`cache`。
+
+## DECISION-087：语义支撑区降为参考值，不参与合格判定（2026-12-07）
+
+- **背景**：用户同意助手建议。整田 `4.12 田4 12m` 实测：作业段离开支撑 `53.4%`、田头转弯段 `37.8%`，作业段反而更高。进一步量得**田块内部只有 `23.0%` 是没有任何掩膜的行间裸土**（作物 `68.1%`、田头 `7.2%`、不确定残差 `3.0%`），而作业段履带有 `53.4%` 落在这种地方——履带是刻意走行间的。
+- **根因**：`planning_support_mask = 作物 ∪ 田头 ∪ 不确定残差`，**不含行间裸土**。对行收获的履带本来就该走在行间，用该指标当门禁等于惩罚正确行为。
+- **决策**：
+  1. `track_outside_support_policy` 默认 `report_only`：作业段与田头转弯段超限都只写 `warnings`，**不影响 `valid`**。
+  2. 指标本身照常计算、照常进入报告与导出，仅取消门禁地位；**田界越界与禁行区仍然硬校验**（DECISION-011 不变）。
+  3. 需要历史门禁时显式设 `track_outside_support_policy = "hard_gate"`，此时恢复 DECISION-084 的作业段门禁。
+  4. `footprint_planner` 与 `path_planner` 两处必须读同一策略键，不得各判各的。
+- **影响**：整田 `4.12 田4 12m` 路线由 `valid=False` 变为 `valid=True`（越界率 `1.3% < 2.0%`，支撑区仅作提示）。
+- **代码锚点**：`footprint_planner.assess_footprint_hard_constraints`、`path_planner.validate_path`、`config.example.json`。
+- **测试锚点**：`tests/test_planar_footprint.py::test_support_metric_is_report_only_by_default`、`::test_support_gate_only_counts_work_segments_when_hard_gate_enabled`、`::test_support_gate_falls_back_when_no_work_segment_metric`、`tests/test_align_logic.py::test_support_metric_is_a_report_value_unless_hard_gate_is_requested`。
