@@ -1398,3 +1398,13 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
 - **影响**：整田 `4.12 田4 12m` 路线由 `valid=False` 变为 `valid=True`（越界率 `1.3% < 2.0%`，支撑区仅作提示）。
 - **代码锚点**：`footprint_planner.assess_footprint_hard_constraints`、`path_planner.validate_path`、`config.example.json`。
 - **测试锚点**：`tests/test_planar_footprint.py::test_support_metric_is_report_only_by_default`、`::test_support_gate_only_counts_work_segments_when_hard_gate_enabled`、`::test_support_gate_falls_back_when_no_work_segment_metric`、`tests/test_align_logic.py::test_support_metric_is_a_report_value_unless_hard_gate_is_requested`。
+
+## DECISION-088：冻结版补 freeze_support，田界闸门失败改成可执行指引（2026-12-07）
+
+- **背景**：v0.4.27 发行包实测两处。其一，冻结版点「运行」后进程树出现 `align.exe --multiprocessing-fork parent_pid=… pipe_handle=…`：入口没有调用 `multiprocessing.freeze_support()`，子进程把整个应用又启动一遍（第二个窗口 + 第二个实例写同一个用户数据目录），而不是执行 fork 目标。其二，点「自动推导」把田界由 `1934.9 m²` 收紧到 `1740.0 m²` 后再点「生成」，田界闸门抛 `ValueError: 已确认作业线未通过田界校验：5 条候选作业线整条落在田块边界外`，界面显示成「路径规划失败: ValueError: …」并带 traceback，用户看不出下一步该做什么。
+- **决策**：
+  1. `src/frozen_main.py` 在任何 torch 导入（`device_runtime` / `app_entry`）之前调用 `multiprocessing.freeze_support()`；源码入口 `main.py` 不改（源码模式下 `sys.executable` 是 python.exe，spawn 本来就正确）。
+  2. 田界闸门失败按**操作员门禁**处理：去掉异常类名前缀与 traceback，只保留闸门给出的中文原因，并追加下一步（生成作业线 → 选择作业线 → 重新规划）。其它阶段失败文案保持原样，不吞异常。
+  3. 自动推导成功后，若田界面积相对原值变化超过 `1%`，追加一条提示：作业线仍按旧田界生成，规划提示越界时请回第 5 步重新生成。**不改变 DECISION-086 的失效范围**（仍只失效路径，不清识别与掩膜）。
+- **影响**：冻结版不再出现第二个应用实例；自动推导后的失败信息从异常文本变为可执行指引。
+- **代码锚点**：`src/frozen_main.py`、`pyside6_app.main_window.MainWindow._finish_failed_task_completion`、`pyside6_app.main_window.MainWindow._on_derive_field_boundary`。

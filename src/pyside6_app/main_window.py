@@ -1703,7 +1703,19 @@ class MainWindow(QMainWindow):
         self.top_toolbar.set_worker_cancel_visible(False)
         self.task_panel.set_task_status(task_id, "failed", text="失败")
         self.lbl_status.setText(f"{label}失败")
-        self.log_panel.error(f"{label}失败: {str(payload.get('error') or '未知错误')}")
+        error_text = str(payload.get("error") or "未知错误")
+        first_line = error_text.split("\n", 1)[0].strip()
+        # 田界闸门是操作员可以用操作解决的门禁，不是程序异常：不要把
+        # 「ValueError: …」和 traceback 甩给用户，而是直接给下一步。
+        if task_type == "plan" and "未通过田界校验" in first_line:
+            detail = first_line.split("ValueError:", 1)[-1].strip()
+            self.log_panel.error(
+                f"{label}失败：{detail}。"
+                "田界收紧后作业线要按新田界重建，请点击：生成作业线，重新生成后"
+                "再点：选择作业线 确认所选，然后重新规划。"
+            )
+        else:
+            self.log_panel.error(f"{label}失败: {error_text}")
         self._clear_task_token_if_current(task_type, payload)
         return True
 
@@ -4656,6 +4668,7 @@ class MainWindow(QMainWindow):
             return
         clean = [(float(p[0]), float(p[1])) for p in ring]
         area_m2 = self._field_area_m2(clean)
+        previous_area_m2 = float(getattr(self.state, "field_area_m2", 0.0) or 0.0)
         source = (
             "auto_recognized_field_surface"
             if diagnostics.get("basis") == "recognized_field_surface"
@@ -4682,6 +4695,16 @@ class MainWindow(QMainWindow):
         self.log_panel.success(
             f"已自动推导田块边界: {len(clean)} 个顶点 | 面积 = {area_info}"
         )
+        if (
+            previous_area_m2 > 0.0
+            and area_m2 > 0.0
+            and abs(area_m2 - previous_area_m2) / previous_area_m2 > 0.01
+        ):
+            self.log_panel.warn(
+                f"田界面积由 {previous_area_m2:.1f} m2 变为 {area_m2:.1f} m2；"
+                "作业线仍按旧田界生成，若规划提示作业线落在田块边界外，"
+                "请回到第 5 步按新田界重新生成作业线。"
+            )
         self._journal.info(f"自动推导田块边界: {len(clean)} 个顶点, 面积={area_info}")
         self._log_action(
             "field.derive", "", vertices=len(clean), area_m2=round(float(area_m2), 3), source=source
