@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased - 2026-12-07
+## 0.4.28 - 2026-12-07
 
 ### 修复
 - **冻结版不再派生第二个应用实例**（DECISION-088）：`src/frozen_main.py` 在任何 torch 导入之前调用 `multiprocessing.freeze_support()`。此前冻结版点「运行」会派生 `align.exe --multiprocessing-fork parent_pid=… pipe_handle=…` 子进程，该子进程把整个应用又启动一遍（第二个窗口），与主实例共用同一用户数据目录。
 - **田界闸门失败改成可执行指引**（DECISION-088）：`_finish_failed_task_completion` 对「已确认作业线未通过田界校验」不再显示 `ValueError:` 前缀与 traceback，改为闸门原因 + 「生成作业线 → 选择作业线 → 重新规划」的下一步；其它失败文案不变。
 - **自动推导后提示作业线口径**（DECISION-088）：自动推导成功且田界面积变化超过 `1%` 时，追加一条提示说明作业线仍按旧田界生成、越界时需回第 5 步重新生成；DECISION-086 的失效范围不变。
+- 新增回归断言 `tests/test_plan_gate_message.py`（田界闸门失败不出现 `ValueError`/traceback，其它失败保留原文）。
 
 ## 0.4.27 - 2026-12-07
 
