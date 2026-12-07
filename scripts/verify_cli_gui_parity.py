@@ -13,10 +13,19 @@ SRC = "E:/zhlonly/project/ALIGN/src"
 sys.path.insert(0, SRC)
 os.environ.setdefault("ALIGN_DISABLE_AUTO_START", "1")
 
-TIF = r"C:\Users\Administrator\AppData\Local\hermes\cache\scratch\align_cli_test\cli\result.tif"
+TIF = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ALIGN_PARITY_TIF", "")).strip()
 
 
 def main() -> int:
+    if not TIF:
+        print(
+            "用法: python scripts/verify_cli_gui_parity.py <已规划项目的 tif 路径>\n"
+            "  或设置环境变量 ALIGN_PARITY_TIF；\n"
+            "  该项目必须已经用 CLI 跑过 plan（缓存里要有 path_validation）。",
+            file=sys.stderr,
+        )
+        return 2
+
     from align_cli import Ctx, _attach_processed_mask, _attach_raw_mask
     from pyside6_app.workers import (
         attach_path_provenance,
@@ -50,22 +59,30 @@ def main() -> int:
 
     require_metric_scale(ctx.geo, ctx.state, processed.shape)
 
-    # 界面 PlanWorker 装配链真身（workers.py:1266-1357）
-    config = path_planning_config_snapshot({})
-    config.update({
-        "min_turn_radius_m": float(ctx.state.harvester_params["turn_radius_m"]),
-        "turn_strategy": str(getattr(ctx.state, "turn_strategy", "auto") or "auto"),
-        "service_point_mode": "reference_only",
-        "include_route_finish_extension": True,
-        "forbidden_mask_confirmed": bool(getattr(ctx.state, "forbidden_regions_confirmed", False)),
-    })
-    selection_report = getattr(ctx.state, "centerline_selection_report", None) or {}
-    selected_ids = list(getattr(ctx.state, "selected_centerline_ids", None) or [])
-    if selected_ids and selection_report.get("selection_origin") == "operator":
-        config["selected_centerline_ids"] = selected_ids
-    from path_planner import normalize_turn_strategy
-    if normalize_turn_strategy(config["turn_strategy"]) == "contour":
-        config["route_order"] = "contour"
+    # 界面 PlanWorker 装配链真身（DECISION-082：运行时键与标定线替换表都走界面同一份实现，
+    # 这里不再手工拼键，否则脚本自身就会成为第三份口径、给出假 PASS/假 FAIL）
+    from pyside6_app.workers import (
+        desktop_path_planning_runtime_config,
+        restore_operator_overrides,
+    )
+
+    config = path_planning_config_snapshot(
+        desktop_path_planning_runtime_config(
+            ctx.cfg,
+            harvester_params=dict(ctx.state.harvester_params or {}),
+            turn_strategy=str(getattr(ctx.state, "turn_strategy", "auto") or "auto"),
+            forbidden_regions_confirmed=bool(
+                getattr(ctx.state, "forbidden_regions_confirmed", False)
+            ),
+            machine_preset=getattr(ctx.state, "machine_preset", None),
+            selected_centerline_ids=list(
+                getattr(ctx.state, "selected_centerline_ids", None)
+                or getattr(ctx.state, "selected_work_band_ids", [])
+                or []
+            ),
+            operator_overrides=restore_operator_overrides(TIF),
+        )
+    )
     config = planning_config_with_mask_evidence(config, mr, ctx.state, processed.shape)
 
     from path_planner import build_band_mask, plan_path
@@ -103,12 +120,11 @@ def main() -> int:
     gui_v = result.get("validation") or {}
     keys = [
         "total_length_m", "work_length_m", "turn_length_m", "entry_exit_length_m",
-        "rolling_canopy_pct", "rolling_body_pct", "rolling_headland_pct",
-        "rolling_core_pct", "track_core_overlap_pct",
         "planned_target_geometric_coverage_pct", "crop_mask_geometric_coverage_pct",
         "detected_mask_geometric_coverage_pct", "track_outside_field_pct",
         "field_efficiency_pct", "valid",
     ]
+    # 理论碾压类指标只作参考，不再纳入 CLI/GUI 一致性对比（2026-12-05 用户裁定）。
     diffs = []
     for key in keys:
         a, b = cli_validation.get(key), gui_v.get(key)

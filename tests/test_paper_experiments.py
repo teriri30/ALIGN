@@ -79,7 +79,55 @@ def test_export_experiment_bundle_writes_tables_figures_cases_and_manifest(tmp_p
 
     with (root / "results_long.csv").open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
-    assert any(row["metric"] == "rolling_canopy_pct" and row["value"] == "1.25" for row in rows)
+    # 理论碾压类指标只作参考，不得进入正式表格（2026-12-05 用户裁定）。
+    assert not any(row["metric"] == "rolling_canopy_pct" for row in rows)
+    assert any(row["metric"] == "total_length_m" and row["value"] == "80.0" for row in rows)
+
+    with (root / "results_wide.csv").open(encoding="utf-8-sig", newline="") as handle:
+        wide_rows = list(csv.DictReader(handle))
+    assert "rolling_canopy_pct" not in wide_rows[0]
+
+
+def test_theoretical_rolling_metrics_are_reference_only():
+    """DECISION-081：理论碾压类指标必须被隔离为参考值，正式指标里不出现。"""
+    from paper_experiments import (
+        _is_reference_only,
+        _segment_type_summary_metrics,
+        split_reference_only_metrics,
+    )
+
+    formal, reference = split_reference_only_metrics({
+        "total_length_m": 80.0,
+        "rolling_canopy_pct": 1.25,
+        "turn_cost_m2": 0.4,
+        "work_turn_cost_m2": 0.2,
+        "crop_mask_geometric_coverage_pct": 96.0,
+    })
+
+    assert formal == {
+        "total_length_m": 80.0,
+        "crop_mask_geometric_coverage_pct": 96.0,
+    }
+    assert reference == {
+        "rolling_canopy_pct": 1.25,
+        "turn_cost_m2": 0.4,
+        "work_turn_cost_m2": 0.2,
+    }
+    assert _is_reference_only("agronomic_damage_cost_m2") is True
+    assert _is_reference_only("track_swept_area_m2") is False
+
+    summary = _segment_type_summary_metrics([
+        {
+            "segment_type": "work",
+            "length_m": 12.0,
+            "track_swept_area_m2": 2.0,
+            "turn_cost_m2": 0.3,
+            "agronomic_damage_cost_m2": 0.5,
+        },
+    ])
+    assert "work_turn_cost_m2" not in summary
+    assert "work_agronomic_damage_cost_m2" not in summary
+    assert summary["work_length_m"] == 12.0
 
 
 def test_runner_isolates_state_and_preserves_failed_cases(tmp_path):

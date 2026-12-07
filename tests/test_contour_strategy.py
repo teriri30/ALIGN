@@ -235,6 +235,42 @@ def test_contour_connector_can_extend_parallel_lines_into_headland_space():
         [(90.0, 30.0), (10.0, 30.0)],
     ]
     polygon = np.asarray(
+        [[-20.0, 0.0], [120.0, 0.0], [120.0, 50.0], [-20.0, 50.0]],
+        dtype=np.float64,
+    )
+
+    anchors, diagnostics = _build_contour_connector_anchors(
+        lines,
+        main_angle=0.0,
+        field_polygon=polygon,
+        mpp=0.1,
+        config={
+            "contour_max_endpoint_extension_m": 4.0,
+            "work_line_endpoint_extension_m": 0.5,
+        },
+        min_turn_radius_m=1.0,
+    )
+
+    assert diagnostics["fallback_reason"] is None
+    assert diagnostics["configured_work_line_endpoint_extension_m"] == pytest.approx(0.5)
+    assert diagnostics["wall_clamped_sides"] == []
+    assert anchors[0]["start"][0] == pytest.approx(5.0)
+    assert anchors[0]["end"][0] == pytest.approx(95.0)
+    assert anchors[1]["start"][0] == pytest.approx(95.0)
+    assert anchors[1]["end"][0] == pytest.approx(5.0)
+
+
+def test_contour_wall_is_pulled_inside_field_to_fit_connector_arc():
+    """DECISION-016: 田头不够宽时墙收到作物端点，不让连接弧探出田界。"""
+    from path_planner import _build_contour_connector_anchors
+
+    lines = [
+        [(10.0, 10.0), (90.0, 10.0)],
+        [(90.0, 40.0), (10.0, 40.0)],
+        [(10.0, 20.0), (90.0, 20.0)],
+        [(90.0, 30.0), (10.0, 30.0)],
+    ]
+    polygon = np.asarray(
         [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]],
         dtype=np.float64,
     )
@@ -248,14 +284,48 @@ def test_contour_connector_can_extend_parallel_lines_into_headland_space():
             "contour_max_endpoint_extension_m": 4.0,
             "work_line_endpoint_extension_m": 0.5,
         },
+        min_turn_radius_m=1.0,
     )
 
     assert diagnostics["fallback_reason"] is None
-    assert diagnostics["configured_work_line_endpoint_extension_m"] == pytest.approx(0.5)
-    assert anchors[0]["start"][0] == pytest.approx(5.0)
-    assert anchors[0]["end"][0] == pytest.approx(95.0)
-    assert anchors[1]["start"][0] == pytest.approx(95.0)
-    assert anchors[1]["end"][0] == pytest.approx(5.0)
+    # 田界到端点只有 1.0 m，等于弧摆出量，因此墙被收到端点本身。
+    assert diagnostics["wall_clearance_m"] == pytest.approx(1.0)
+    assert diagnostics["wall_clamped_sides"] == ["low", "high"]
+    assert diagnostics["wall_clamped"] is True
+    assert diagnostics["wall_clearance_insufficient"] is False
+    assert anchors[0]["start"][0] == pytest.approx(10.0)
+    assert anchors[0]["end"][0] == pytest.approx(90.0)
+
+
+def test_contour_wall_reports_insufficient_headland_without_shortening_crop():
+    """端点已贴田界时不得为迁就田界而缩短作业线，只记录空间不足。"""
+    from path_planner import _build_contour_connector_anchors
+
+    lines = [
+        [(10.0, 10.0), (90.0, 10.0)],
+        [(90.0, 40.0), (10.0, 40.0)],
+        [(10.0, 20.0), (90.0, 20.0)],
+        [(90.0, 30.0), (10.0, 30.0)],
+    ]
+    polygon = np.asarray(
+        [[10.0, 0.0], [90.0, 0.0], [90.0, 50.0], [10.0, 50.0]],
+        dtype=np.float64,
+    )
+
+    anchors, diagnostics = _build_contour_connector_anchors(
+        lines,
+        main_angle=0.0,
+        field_polygon=polygon,
+        mpp=0.1,
+        config={"contour_max_endpoint_extension_m": 4.0},
+        min_turn_radius_m=1.0,
+    )
+
+    assert diagnostics["fallback_reason"] is None
+    assert diagnostics["wall_clearance_insufficient_sides"] == ["low", "high"]
+    assert diagnostics["wall_clearance_insufficient"] is True
+    assert anchors[0]["start"][0] == pytest.approx(10.0)
+    assert anchors[0]["end"][0] == pytest.approx(90.0)
 
 
 def test_contour_outer_loop_may_cross_more_than_four_metres():

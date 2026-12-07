@@ -411,3 +411,97 @@ def test_machine_compatibility_directory_export_starts_at_001(tmp_path):
     assert diagnostics["file_count"] == 1
     assert diagnostics["output_files"] == [str(output_dir / "001.txt")]
     assert (output_dir / "001.txt").exists()
+
+
+def _envelope_harvester():
+    return {
+        "track_width_m": 0.35,
+        "track_gauge_m": 1.3,
+        "cutter_width_m": 2.0,
+        "cutter_forward_offset_m": 1.35,
+    }
+
+
+def test_export_envelope_report_flags_tracks_and_cutter_outside_the_field():
+    """DECISION-081：导出直弦必须补算履带/割台出界；只报告，不抛异常、不拦截。"""
+    from path_planner import assess_machine_envelope_outside_field
+
+    field = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+    # 1 m/px：履带外缘在 y=±(0.65+0.175)=±0.825 px，割台在前方 1.35 px、半宽 1 px。
+    # 路线贴着田块上边缘（y=0.3），右侧履带与割台都会压出田界。
+    compat_points = [
+        {"pixel_x": 10.0, "pixel_y": 0.3, "status": 1},
+        {"pixel_x": 90.0, "pixel_y": 0.3, "status": 1},
+    ]
+
+    report = assess_machine_envelope_outside_field(
+        compat_points,
+        field_polygon=field,
+        meters_per_pixel=1.0,
+        harvester=_envelope_harvester(),
+    )
+
+    assert report["checked"] is True
+    assert report["policy"] == "report_only"
+    assert report["violation_count"] >= 1
+    assert report["track_outside_field"] is True
+    assert report["outside_area_m2"] > 0.0
+    assert all(
+        set(item) == {"segment", "part", "outside_area_m2", "point"}
+        for item in report["violations"]
+    )
+
+
+def test_export_envelope_report_is_clean_inside_the_field():
+    from path_planner import assess_machine_envelope_outside_field
+
+    field = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+    compat_points = [
+        {"pixel_x": 20.0, "pixel_y": 50.0, "status": 1},
+        {"pixel_x": 80.0, "pixel_y": 50.0, "status": 1},
+    ]
+
+    report = assess_machine_envelope_outside_field(
+        compat_points,
+        field_polygon=field,
+        meters_per_pixel=1.0,
+        harvester=_envelope_harvester(),
+    )
+
+    assert report["checked"] is True
+    assert report["violation_count"] == 0
+    assert report["track_outside_field"] is False
+    assert report["cutter_outside_field"] is False
+    assert report["outside_area_m2"] == 0.0
+
+
+def test_export_envelope_report_never_silently_claims_no_violation():
+    """DECISION-081：缺比例尺或机具参数时必须写明没算，不能当成“没有出界”。"""
+    from path_planner import assess_machine_envelope_outside_field
+
+    field = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]])
+    compat_points = [
+        {"pixel_x": 10.0, "pixel_y": 1.0, "status": 1},
+        {"pixel_x": 90.0, "pixel_y": 1.0, "status": 1},
+    ]
+
+    no_scale = assess_machine_envelope_outside_field(
+        compat_points, field_polygon=field, meters_per_pixel=None,
+        harvester=_envelope_harvester(),
+    )
+    assert no_scale["checked"] is False
+    assert no_scale["reason"] == "metric_scale_missing"
+    assert no_scale["violation_count"] == 0
+
+    no_harvester = assess_machine_envelope_outside_field(
+        compat_points, field_polygon=field, meters_per_pixel=1.0, harvester={},
+    )
+    assert no_harvester["checked"] is False
+    assert no_harvester["reason"] == "harvester_parameters_missing"
+
+    no_boundary = assess_machine_envelope_outside_field(
+        compat_points, field_polygon=None, meters_per_pixel=1.0,
+        harvester=_envelope_harvester(),
+    )
+    assert no_boundary["checked"] is False
+    assert no_boundary["reason"] == "field_boundary_missing"

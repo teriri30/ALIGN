@@ -2891,6 +2891,28 @@ def _recenter_band_centerlines(bands, mpp: float, config: Optional[Dict] = None)
         band["recenter_m"] = float(np.median(np.abs(shift)) * mpp)
 
 
+def derive_support_masks(processed_mask, headland_mask=None, uncertain_residual_mask=None):
+    """DECISION-009 / DECISION-082: 规划支撑层与中性支撑层的唯一推导。
+
+    掩膜管线、界面恢复、命令层与项目重开（CacheRestoreWorker）必须产出逐字节
+    一致的数组；任何一侧漏推导，路径阶段的语义掩膜指纹就对不上，没改过输入的
+    项目也会被判成"路径缓存失效"。
+    """
+    import cv2
+
+    neutral = (
+        uncertain_residual_mask
+        if isinstance(uncertain_residual_mask, np.ndarray)
+        else None
+    )
+    support = processed_mask.copy()
+    if isinstance(headland_mask, np.ndarray):
+        support = cv2.bitwise_or(support, headland_mask)
+    if neutral is not None:
+        support = cv2.bitwise_or(support, neutral)
+    return support, neutral
+
+
 def regularize_crop_mask(
     mask: np.ndarray,
     geo=None,
@@ -3531,10 +3553,8 @@ def regularize_crop_mask(
     narrow = [item for item in bands if item.get("band_type") == "narrow"]
     visible_body_bool = visible_body > 0
     headland_bool = headland_mask > 0
-    neutral_support_mask = uncertain_residual_mask
-    planning_support_mask = cv2.bitwise_or(
-        cv2.bitwise_or(visible_body, headland_mask),
-        neutral_support_mask,
+    planning_support_mask, neutral_support_mask = derive_support_masks(
+        visible_body, headland_mask, uncertain_residual_mask
     )
     intersection = int(np.count_nonzero(raw_bool & visible_body_bool))
     union = int(np.count_nonzero(raw_bool | visible_body_bool))

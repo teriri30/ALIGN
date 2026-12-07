@@ -21,6 +21,50 @@ from config import save_json_atomic
 
 EXPERIMENT_SCHEMA = "align.paper-experiment.v1"
 
+# 用户裁定（2026-12-05）：理论碾压类指标依赖当期冠层掩膜面积，不同时期不可比，
+# 只能作为参考值，不得进入正式论文指标、表格、图和结论。字段本身仍保留在后端
+# 校验产物与导出清单的 reference_only_metrics 中，不破坏既有数据契约。
+REFERENCE_ONLY_METRICS = (
+    "rolling_canopy_pct",
+    "rolling_body_pct",
+    "rolling_headland_pct",
+    "rolling_core_pct",
+    "track_core_overlap_pct",
+    "turn_cost_m2",
+    "agronomic_damage_cost_m2",
+    "physical_crop_rolling_area_m2",
+    "track_rolling_visit_once_area_m2",
+    "track_rolling_visit_twice_or_more_area_m2",
+    "headland_turn_track_overlap_area_m2",
+)
+REFERENCE_ONLY_SEGMENT_METRICS = (
+    "turn_cost_m2",
+    "agronomic_damage_cost_m2",
+    "track_body_overlap_area_m2",
+    "track_headland_overlap_area_m2",
+)
+
+
+def _is_reference_only(metric: str) -> bool:
+    """Return whether a metric is a theoretical rolling reference value."""
+    name = str(metric)
+    for candidate in REFERENCE_ONLY_METRICS + REFERENCE_ONLY_SEGMENT_METRICS:
+        if name == candidate or name.endswith("_" + candidate):
+            return True
+    return False
+
+
+def split_reference_only_metrics(metrics: Mapping[str, Any]) -> tuple[dict, dict]:
+    """Split formal metrics from theoretical rolling reference values.
+
+    DECISION-081：理论碾压类指标只能作为参考值，不得进入正式指标、表格、图和结论。
+    """
+    formal: dict = {}
+    reference: dict = {}
+    for name, value in (metrics or {}).items():
+        (reference if _is_reference_only(name) else formal)[str(name)] = value
+    return formal, reference
+
 
 def default_experiment_plan(model_paths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """Freeze one input while comparing the currently implemented mask stages.
@@ -118,6 +162,8 @@ def _metric_rows(records: Sequence[Mapping[str, Any]]) -> list[dict]:
         if not metrics:
             rows.append({**base, "metric": "", "value": "", "unit": ""})
         for metric, value in metrics.items():
+            if _is_reference_only(metric):
+                continue
             if isinstance(value, (int, float, np.number)) and np.isfinite(float(value)):
                 rows.append({**base, "metric": str(metric), "value": value, "unit": _metric_unit(metric)})
     return rows
@@ -162,6 +208,8 @@ def _segment_metric_rows(records: Sequence[Mapping[str, Any]]) -> tuple[list[dic
             for key, value in segment.items():
                 if key in {"segment_index", "segment_type"}:
                     continue
+                if _is_reference_only(key):
+                    continue
                 if isinstance(value, (int, float, np.number)) and not isinstance(value, bool) and np.isfinite(float(value)):
                     row[str(key)] = float(value)
                     metric_names.add(str(key))
@@ -176,13 +224,9 @@ _REQUIRED_SEGMENT_TYPES = (
 _SEGMENT_SUMMARY_METRICS = (
     "length_m",
     "track_swept_area_m2",
-    "track_body_overlap_area_m2",
-    "track_headland_overlap_area_m2",
     "track_uncertain_overlap_area_m2",
     "track_forbidden_overlap_area_m2",
     "outside_field_area_m2",
-    "turn_cost_m2",
-    "agronomic_damage_cost_m2",
 )
 
 def _segment_type_summary_metrics(segment_metrics: Sequence[Mapping[str, Any]]) -> dict:
@@ -225,7 +269,12 @@ def _segment_type_summary_metrics(segment_metrics: Sequence[Mapping[str, Any]]) 
 
 
 def _wide_rows(records: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[str]]:
-    metric_names = sorted({str(key) for record in records for key in (record.get("metrics") or {})})
+    metric_names = sorted({
+        str(key)
+        for record in records
+        for key in (record.get("metrics") or {})
+        if not _is_reference_only(key)
+    })
     fields = ["case_id", "module", "status", "error", *metric_names]
     rows = []
     for record in records:
@@ -237,6 +286,8 @@ def _wide_rows(records: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[s
             "error": record.get("error", "") or "",
         })
         for name, value in (record.get("metrics") or {}).items():
+            if _is_reference_only(name):
+                continue
             if isinstance(value, (int, float, np.number)) and np.isfinite(float(value)):
                 row[str(name)] = value
         rows.append(row)
@@ -245,7 +296,7 @@ def _wide_rows(records: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[s
 
 def _draw_metric_figure(path: Path, records: Sequence[Mapping[str, Any]], module: str) -> None:
     selected = [record for record in records if record.get("module") == module and record.get("status") == "completed"]
-    metric_names = [name for name in ("intersection_over_union", "dice", "crop_mask_geometric_coverage_pct", "rolling_canopy_pct", "total_length_m", "runtime_seconds") if any(name in (record.get("metrics") or {}) for record in selected)]
+    metric_names = [name for name in ("intersection_over_union", "dice", "crop_mask_geometric_coverage_pct", "total_length_m", "runtime_seconds") if any(name in (record.get("metrics") or {}) for record in selected)]
     width, row_height = 1100, 52
     height = max(180, 90 + row_height * max(1, len(selected)) * max(1, len(metric_names)))
     canvas = np.full((height, width, 3), 255, dtype=np.uint8)
@@ -530,6 +581,8 @@ class PaperExperimentRunner:
                 metrics["runtime_seconds"] = float(time.perf_counter() - case_started)
                 segment_metrics = list((result.get("validation") or {}).get("segment_metrics") or [])
                 metrics.update(_segment_type_summary_metrics(segment_metrics))
+                # 用户裁定：理论碾压类指标只作参考，正式指标、表格和图里不出现。
+                metrics, reference_only_metrics = split_reference_only_metrics(metrics)
                 turn_semantics = {
                     "requested_strategy": turn_assessment.get("user_requested_strategy", strategy),
                     "candidate_strategy": turn_assessment.get("candidate_strategy", strategy),
@@ -539,6 +592,7 @@ class PaperExperimentRunner:
                 records.append({
                     "case_id": case_id, "module": "path", "status": "completed",
                     "metrics": metrics,
+                    "reference_only_metrics": reference_only_metrics,
                     "segment_metrics": segment_metrics,
                     "parameters": {
                         **dict(case),
@@ -631,7 +685,10 @@ def _export_experiment_bundle_base(
         "- `tables/`：按模块拆分的对比表。\n"
         "- `figures/`：自动生成的初步指标图，可作为论文制图底稿。\n"
         "- `cases/`：每个实验组的掩膜、路径预览和完整结果。\n\n"
-        "监督分割指标仅在提供人工真值掩膜时产生。预计碾压率和几何覆盖率是二维影像平面指标，不等同于实际产量损失或收获率。\n",
+        "监督分割指标仅在提供人工真值掩膜时产生。几何覆盖率是二维影像平面指标，不等同于实际产量损失或收获率。\n"
+        "理论碾压类指标（碾压率、碾压代价、履带压过的作物面积等）依赖当期冠层掩膜面积，不同时期不可比，"
+        "只作为参考值保留在 `experiment_manifest.json` 与 `cases/*/result.json` 的 `reference_only_metrics` 中，"
+        "不进入 `results_long.csv`、`results_wide.csv`、`tables/`、`figures/` 和 `path_segments.csv`，也不得作为论文结论或判据。\n",
         encoding="utf-8",
     )
     return str(root)

@@ -382,6 +382,99 @@ def path_planning_config_snapshot(runtime_config=None):
     return config
 
 
+def restore_operator_overrides(tif_path, *, with_report=False):
+    """按界面同一口径重建人工标定线替换表（MW:_operator_paths_payload + _operator_overrides）。
+
+    DECISION-082：规划记录、导出校验、项目重开与命令层都走这一份，避免 tif_path
+    取值或版本判断在两侧出现差异。读不到或已失效时返回空表（fail-safe，与界面一致）。
+    """
+    tif = str(tif_path or "")
+    report: dict = {}
+    empty = ({}, report) if with_report else {}
+    if not tif:
+        return empty
+    try:
+        import cache
+        import operator_paths
+        from row_geometry import MASK_REGULARIZATION_VERSION
+
+        payload = cache.load_operator_paths(tif) or {}
+        if not isinstance(payload, dict):
+            return empty
+        try:
+            payload = operator_paths.normalize_payload(payload)
+        except ValueError:
+            return empty
+        if not payload.get("lines"):
+            return empty
+        overrides, report = operator_paths.planner_overrides(
+            payload,
+            mask_version=int(MASK_REGULARIZATION_VERSION),
+            tif_path=tif,
+        )
+        overrides = overrides or {}
+        report = report or {}
+        return (overrides, report) if with_report else overrides
+    except Exception:
+        return empty
+
+
+def desktop_path_planning_runtime_config(
+    cfg,
+    *,
+    harvester_params,
+    turn_strategy,
+    forbidden_regions_confirmed=False,
+    machine_preset=None,
+    selected_centerline_ids=None,
+    operator_overrides=None,
+):
+    """DECISION-001 / DECISION-007 / DECISION-082: 规划记录、导出校验、项目重开共用的桌面运行时键。
+
+    三个消费点必须产出同一份键集合，否则 ``path input fingerprint does not match``：
+    规划记录写入的键，导出校验或重开恢复少一个，就会把没变过的路径判成失效。
+    ``selected_centerline_ids`` 只要有 id 就写入——生成作业线时即使默认全选
+    （selection_origin="default_all"）也已把 id 落进状态，不能再按 origin 过滤。
+    """
+    from harvester_presets import preset_protocol, resolve_machine_presets
+    from path_planner import normalize_turn_strategy
+    from xingguang_export import XINGGUANG_WAYPOINT_MODE
+
+    turn_strategy = str(turn_strategy or "auto")
+    try:
+        xingguang_protocol = preset_protocol(
+            machine_preset, resolve_machine_presets(cfg.section("harvester_presets"))
+        ) == "xingguang_json"
+    except Exception:
+        xingguang_protocol = False
+    runtime = {
+        "min_turn_radius_m": float(harvester_params["turn_radius_m"]),
+        "turn_strategy": turn_strategy,
+        "service_point_mode": "reference_only",
+        "include_route_finish_extension": (
+            turn_strategy != XINGGUANG_WAYPOINT_MODE and not xingguang_protocol
+        ),
+        "headland_turn_extension_m": float(cfg.HEADLAND_TURN_EXTENSION_M),
+        "forbidden_mask_confirmed": bool(forbidden_regions_confirmed),
+    }
+    selected_ids = [str(value) for value in (selected_centerline_ids or [])]
+    if selected_ids:
+        runtime["selected_centerline_ids"] = selected_ids
+    if operator_overrides:
+        runtime["operator_centerlines"] = dict(operator_overrides)
+    try:
+        if normalize_turn_strategy(turn_strategy) == "contour":
+            runtime["route_order"] = "contour"
+    except Exception:
+        if turn_strategy.strip().lower() in {"contour", "spiral"}:
+            runtime["route_order"] = "contour"
+    if xingguang_protocol and runtime.get("route_order") == "contour":
+        # DECISION-075/076: the optional half-meter extension creates
+        # separate approach endpoints closer than the JSON protocol allows.
+        runtime["work_line_endpoint_extension_m"] = 0.0
+    return runtime
+
+
 def planning_config_with_mask_evidence(config_snapshot, mask_result, state, shape):
     """DECISION-009/013: inject the same semantic evidence into every planner path."""
     config = dict(config_snapshot or {})
@@ -804,17 +897,40 @@ class CacheRestoreWorker(QObject):
                     raise ProvenanceError("path input mask is invalid or path is absent")
                 path_inputs = dict(path_record.get("inputs") or {})
                 path_inputs["mask_fingerprint"] = str(mask_record.get("fingerprint", ""))
-                current_path_config = cfg.section("path_planning")
                 harvester = dict(saved.get("harvester_params") or {})
-                current_path_config.update({
-                    "min_turn_radius_m": float(harvester.get("turn_radius_m", cfg.MIN_TURN_RADIUS_M)),
-                    "turn_strategy": str(saved.get("turn_strategy", "auto")),
-                    "forbidden_mask_confirmed": bool(
-                        saved.get("forbidden_regions_confirmed", False)
-                    ),
-                })
+                # DECISION-082: 与规划记录、导出校验共用同一份运行时键构造器。
+                # 少任何一个键都会让没变过的路径被判成"输入指纹不一致"。
+                current_path_config = path_planning_config_snapshot(
+                    desktop_path_planning_runtime_config(
+                        cfg,
+                        harvester_params=harvester,
+                        turn_strategy=str(saved.get("turn_strategy", "auto")),
+                        forbidden_regions_confirmed=bool(
+                            saved.get("forbidden_regions_confirmed", False)
+                        ),
+                        machine_preset=saved.get("machine_preset"),
+                        selected_centerline_ids=(
+                            saved.get("selected_centerline_ids")
+                            or saved.get("selected_work_band_ids")
+                            or []
+                        ),
+                        operator_overrides=restore_operator_overrides(self.path),
+                    )
+                )
                 restored_mask_result = dict(processed_layers)
                 restored_mask_result["processed_mask"] = processed_mask
+                # DECISION-082: 语义掩膜必须与规划侧同源推导（processed ∪ headland ∪
+                # uncertain），否则指纹对不上、没改过输入也会被判成路径缓存失效。
+                from row_geometry import derive_support_masks
+
+                support_mask, neutral_mask = derive_support_masks(
+                    processed_mask,
+                    restored_mask_result.get("headland_mask"),
+                    restored_mask_result.get("uncertain_residual_mask"),
+                )
+                restored_mask_result["planning_support_mask"] = support_mask
+                if neutral_mask is not None:
+                    restored_mask_result["neutral_support_mask"] = neutral_mask
                 restored_state = SimpleNamespace(
                     forbidden_regions=list(saved.get("forbidden_regions") or []),
                     forbidden_regions_confirmed=bool(

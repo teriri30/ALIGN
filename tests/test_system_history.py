@@ -659,3 +659,82 @@ def test_viewer_captures_service_point_drag_before_left_button_pan():
     # point remains at the requested scene location within that subpixel error,
     # rather than requiring binary-identical floating-point coordinates.
     assert window.state.entry_point == pytest.approx((30.0, 35.0), abs=0.25)
+
+
+def test_cache_restore_recovers_project_generation_so_saves_are_not_rejected(
+    tmp_path, monkeypatch
+):
+    """DECISION-025/DECISION-081: a restored project keeps the generation it was saved with.
+
+    A fresh session used to keep its own lower generation, so every later save
+    was rejected as a stale write while the GUI still reported success.
+    """
+    import cache
+    from provenance import file_sha256
+
+    source = tmp_path / "field.tif"
+    source.write_bytes(b"generation-restore")
+    monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
+
+    saved_state = AppState()
+    saved_state.tif_path = str(source)
+    saved_state.source_sha256 = file_sha256(str(source))
+    saved_state.project_generation = 3
+    saved_state.field_boundary = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)]
+    assert cache.save_project_state(str(source), saved_state, stage="generation-test")
+
+    window = _window()
+    monkeypatch.setattr(window, "_sync_cache_model_identity", lambda: True)
+    window._tif_path = str(source)
+    window.state.tif_path = str(source)
+    window.state.source_sha256 = saved_state.source_sha256
+    window.state.project_generation = 1
+    window._restore_cache_payload(
+        {
+            "path": str(source),
+            "saved": {
+                "project_generation": 3,
+                "turn_strategy": "contour",
+                "harvester_params": {},
+            },
+            "processed_cache_valid": False,
+            "path_cache_valid": False,
+            "history": {"undo_stack": [], "redo_stack": [], "messages": []},
+        }
+    )
+
+    assert window.state.project_generation == 3
+    assert (
+        cache.save_project_state(str(source), window.state, stage="after-restore")
+        is True
+    )
+
+
+def test_manual_save_reports_a_rejected_write_instead_of_success(monkeypatch):
+    """DECISION-025/DECISION-081: a rejected save must never be reported as saved."""
+    import cache
+    import pyside6_app.main_window as main_window_module
+
+    window = _window()
+    window._tif_path = "field.tif"
+    events = []
+    monkeypatch.setattr(
+        window.log_panel, "success", lambda text: events.append(("success", text))
+    )
+    monkeypatch.setattr(
+        window.log_panel, "error", lambda text: events.append(("error", text))
+    )
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "warning",
+        staticmethod(lambda *args, **kwargs: None),
+    )
+    monkeypatch.setattr(cache, "save_project_state", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        cache, "wait_for_project_state_saves", lambda *args, **kwargs: None
+    )
+
+    window._on_save_project()
+
+    assert not any(kind == "success" for kind, _ in events)
+    assert any(kind == "error" for kind, _ in events)

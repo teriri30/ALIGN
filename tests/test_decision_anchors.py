@@ -134,6 +134,27 @@ DECISION_ANCHORS = {
         "src/xingguang_export.py",
         "tests/test_xingguang_export.py",
     ),
+    "DECISION-081": (
+        "docs/DECISIONS.md",
+        "src/paper_experiments.py",
+        "src/path_planner.py",
+        "src/footprint_planner.py",
+        "src/cache.py",
+        "src/pyside6_app/main_window.py",
+        "tests/test_paper_experiments.py",
+        "tests/test_machine_compat_export.py",
+        "tests/test_align_logic.py",
+        "tests/test_system_history.py",
+    ),
+    "DECISION-082": (
+        "docs/DECISIONS.md",
+        "src/row_geometry.py",
+        "src/pyside6_app/workers.py",
+        "src/pyside6_app/main_window.py",
+        "src/align_cli.py",
+        "tests/test_worker_path_contract.py",
+        "tests/test_align_cli_contract.py",
+    ),
 }
 
 
