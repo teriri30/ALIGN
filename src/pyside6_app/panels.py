@@ -689,7 +689,9 @@ class StepCard(QWidget):
         # 3 px status rail on the left edge, inside the rounded corner.
         rail_color = QColor(rail)
         if not active:
-            rail_color.setAlpha(int(70 + 150 * hover))
+            # Idle steps already have an outline and label; leave the rail
+            # quiet until hover so the current step is easier to find.
+            rail_color.setAlpha(int(150 * hover))
         rail_rect = QRectF(rect.left() + 0.5, rect.top() + 3.0,
                            3.0, max(0.0, rect.height() - 6.0))
         painter.setPen(Qt.NoPen)
@@ -2373,7 +2375,7 @@ class RouteInfoPanel(QWidget):
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(QFrame.NoFrame)
         self._scroll = sc
         self._list_container = QWidget(); self._list_layout = QVBoxLayout(self._list_container); self._list_layout.setContentsMargins(8,0,8,0); self._list_layout.setSpacing(2)
-        self._empty_label = QLabel("尚无路径结果。"); self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dimmer']};padding:8px;")
+        self._empty_label = QLabel("尚无路径结果。"); self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dim']};padding:8px;")
         self._list_layout.addWidget(self._empty_label); self._list_layout.addStretch(); sc.setWidget(self._list_container); lo.addWidget(sc,1)
     def _clear_list(self):
         while self._list_layout.count():
@@ -2577,7 +2579,7 @@ class RouteInfoPanel(QWidget):
         self._edit_hint.setStyleSheet(
             f"font-size:{scaled_px(11)}px;color:{COLORS['text_accent']};padding:0 14px 6px;"
         )
-        self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dimmer']};padding:8px;")
+        self._empty_label.setStyleSheet(f"font-size:{scaled_px(13)}px;color:{COLORS['text_dim']};padding:8px;")
         for row in self.findChildren(RouteSegmentRow):
             row.refresh_theme()
     @staticmethod

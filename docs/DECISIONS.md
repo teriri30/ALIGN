@@ -819,8 +819,9 @@
   1. 顶栏图标按钮的最小可点面积 ≥ 36x32，图标 ≥ 22px（`tests/test_top_bar_affordance.py` 断言），不要再回到"透明底 + 24px 图标"的写法。
   2. 顶栏高度必须比最高的按钮至少高 8px，否则按钮被裁。
   3. 顶栏不得写 `font-family`（与 DECISION-046 一致）。
-- 代码锚点：`src/pyside6_app/top_bar.py::TopToolbar._build_ui`（右侧按钮样式、`setFixedHeight(46)`）、`ui_icons.theme_icon/settings_icon`（颜色参数）。
-- 测试锚点：`tests/test_top_bar_affordance.py`（3 条：可点面积与手型光标、可见底色与亮色图标、顶栏高度）。
+- 顶栏用留白区分左侧撤销/重做、标题与影像名、右侧设置/主题；不改变按钮所在侧。右侧按钮的淡底与亮图标在主题刷新时保留，键盘焦点用主题强调色描边。长影像名按实际字宽做中间省略，悬停显示全名。
+- 代码锚点：`src/pyside6_app/top_bar.py::TopToolbar._build_ui/refresh_theme/_icon_button_style`、`ui_icons.theme_icon/settings_icon`（颜色参数）。
+- 测试锚点：`tests/test_top_bar_affordance.py`（点击面积、主题刷新后的底色与键盘焦点、顶栏高度、长影像名省略）。
 
 ## DECISION-048：卡片液态玻璃（模糊快照背板）（2026-10-23）
 

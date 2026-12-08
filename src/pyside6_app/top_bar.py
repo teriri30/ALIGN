@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
     QToolButton, QComboBox, QProgressBar, QFrame, QSizePolicy,
 )
-from pyside6_app.styles import COLORS, ThemeManager
+from pyside6_app.styles import COLORS, ThemeManager, scaled_px
 from pyside6_app.ui_icons import (
     undo_icon, redo_icon, theme_icon, settings_icon,
 )
@@ -62,80 +62,65 @@ class TopToolbar(QWidget):
         super().__init__(parent)
         self.setFixedHeight(46)
         self.setObjectName("topToolbar")
-        self.setStyleSheet(f"QWidget#topToolbar{{background:{COLORS['bg_dark']};border-bottom:1px solid {COLORS['border']};}}")
         self._action_buttons = {}
         self._history_buttons = {}
+        self._filename = ""
         self._build_ui()
+        self.refresh_theme()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self); layout.setContentsMargins(10,6,12,6); layout.setSpacing(0)
-        row1 = QHBoxLayout(); row1.setSpacing(6)
-        self._tb_btns = []
-        self._seps = []
-        # undo/redo 放左上角
-        for aid, tip, icon_fn in (
-            ("UNDO", "撤销上一步操作", undo_icon),
-            ("REDO", "重做上一步撤销", redo_icon),
-        ):
-            btn = QToolButton()
-            btn.setToolTip(tip)
-            btn.setAccessibleName(tip)
-            btn.setFixedSize(34, 34)
-            btn.setIconSize(QSize(22, 22))
-            btn.setIcon(icon_fn(COLORS['text'], COLORS['text_dim']))
-            btn.setStyleSheet(self._history_button_style())
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 6, 12, 6)
+        row.setSpacing(4)
+        for aid, tip in (("UNDO", "撤销上一步操作"), ("REDO", "重做上一步撤销")):
+            btn = self._icon_button(tip, 34, 22)
             btn.clicked.connect(lambda checked, a=aid: self.action_clicked.emit(a))
-            row1.addWidget(btn)
-            self._tb_btns.append(btn)
             self._history_buttons[aid] = btn
+            row.addWidget(btn)
         self.set_history_available(False, False)
-        sep0 = QFrame(); sep0.setFrameShape(QFrame.VLine)
-        sep0.setStyleSheet(f"background:{COLORS['border']};max-width:1px;max-height:24px;")
-        sep0.setFixedHeight(24); row1.addWidget(sep0); self._seps.append(sep0)
+        # 用间距分组；保留两端按钮的位置习惯，不加竖分隔线。
+        row.addSpacing(10)
         self._title_lbl = QLabel("ALIGN 农机作业规划系统")
-        self._title_lbl.setStyleSheet(f"font-size:16px;font-weight:600;color:{COLORS['text_bright']};padding:0 8px;")
-        row1.addWidget(self._title_lbl)
-        sep = QFrame(); sep.setFrameShape(QFrame.VLine)
-        sep.setStyleSheet(f"background:{COLORS['border']};max-width:1px;max-height:24px;")
-        sep.setFixedHeight(24); row1.addWidget(sep); self._seps.append(sep)
-        self.lbl_filename = QLabel("")
-        self.lbl_filename.setStyleSheet(f"color:{COLORS['text_dim']};font-size:12px;padding:0 8px;")
-        self.lbl_filename.setFixedWidth(180); row1.addWidget(self.lbl_filename)
-        row1.addStretch()
-        self._theme_btn = None
-        self._settings_btn = None
-        # settings/theme 放右侧
-        for aid in ("SETTINGS", "THEME"):
-            btn = QToolButton()
-            # 34x34 的可点区域 + 淡底描边：原来的 32x28 无底色，深色主题下几乎看不见
-            btn.setFixedSize(38, 34)
-            btn.setIconSize(QSize(24, 24))
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(
-                f"QToolButton{{background:{COLORS['bg_light']};color:{COLORS['text_bright']};"
-                f"border:1px solid {COLORS['border']};border-radius:8px;}}"
-                f"QToolButton:hover{{background:{COLORS['bg_hover']};"
-                f"border-color:{COLORS['border_light']};}}"
-                f"QToolButton:pressed{{background:{COLORS['border']};}}"
-            )
-            if aid == "THEME":
-                btn.setToolTip("切换深色/浅色主题")
-                btn.setIcon(theme_icon(ThemeManager.instance().current_theme(), COLORS['text_bright']))
-                btn.clicked.connect(self.theme_toggle.emit)
-                self._theme_btn = btn
-            else:
-                btn.setToolTip("设置")
-                btn.setAccessibleName("设置")
-                btn.setIcon(settings_icon(COLORS['text_bright']))
-                btn.clicked.connect(lambda checked, a=aid: self.action_clicked.emit(a))
-                self._settings_btn = btn
-            row1.addWidget(btn); self._tb_btns.append(btn)
-        layout.addLayout(row1)
+        row.addWidget(self._title_lbl)
+        row.addSpacing(12)
+        self.lbl_filename = QLabel()
+        self.lbl_filename.setTextFormat(Qt.PlainText)
+        self.lbl_filename.setFixedWidth(300)
+        self.lbl_filename.hide()
+        row.addWidget(self.lbl_filename)
+        row.addStretch()
+
+        self._settings_btn = self._icon_button("设置", 38, 24)
+        self._settings_btn.clicked.connect(lambda: self.action_clicked.emit("SETTINGS"))
+        self._theme_btn = self._icon_button("切换深色/浅色主题", 38, 24)
+        self._theme_btn.clicked.connect(self.theme_toggle.emit)
+        row.addWidget(self._settings_btn)
+        row.addWidget(self._theme_btn)
+
+    @staticmethod
+    def _icon_button(tip, width, icon_size):
+        btn = QToolButton()
+        btn.setToolTip(tip)
+        btn.setAccessibleName(tip)
+        btn.setFixedSize(width, 34)
+        btn.setIconSize(QSize(icon_size, icon_size))
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setFocusPolicy(Qt.StrongFocus)
+        return btn
 
     def set_filename(self, path):
-        name = path.replace("\\","/").split("/")[-1]
-        if len(name)>28: name = name[:10]+"..."+name[-7:]
-        self.lbl_filename.setText(name)
+        self._filename = path.replace("\\", "/").rsplit("/", 1)[-1]
+        self.lbl_filename.setToolTip(self._filename)
+        self.lbl_filename.setAccessibleName(self._filename)
+        self.lbl_filename.setVisible(bool(self._filename))
+        self._update_filename_text()
+
+    def _update_filename_text(self):
+        label = self.lbl_filename
+        label.setText(label.fontMetrics().elidedText(
+            self._filename, Qt.ElideMiddle, label.contentsRect().width(),
+        ))
+
     def update_theme_icon(self, theme_name):
         tips = {
             "dark": "当前: 深色 → 点击切换浅色",
@@ -149,27 +134,21 @@ class TopToolbar(QWidget):
         """主题切换后重新应用内联样式"""
         self.setStyleSheet(
             f"QWidget#topToolbar{{background:{COLORS['bg_dark']};border-bottom:1px solid {COLORS['border']};}}")
-        # 工具栏按钮 (undo/redo/settings/theme)
-        btn_style = self._history_button_style()
-        for btn in getattr(self, '_tb_btns', []):
-            btn.setStyleSheet(btn_style)
-        for aid, btn in getattr(self, '_history_buttons', {}).items():
+        for aid, btn in self._history_buttons.items():
             icon_fn = undo_icon if aid == "UNDO" else redo_icon
             btn.setIcon(icon_fn(COLORS['text'], COLORS['text_dim']))
-        if self._settings_btn:
-            self._settings_btn.setIcon(settings_icon(COLORS['text']))
+            btn.setStyleSheet(self._icon_button_style())
+        # DECISION-047: the utility buttons must keep their surface in both themes.
+        utility_style = self._icon_button_style(utility=True)
+        self._settings_btn.setStyleSheet(utility_style)
+        self._theme_btn.setStyleSheet(utility_style)
+        self._settings_btn.setIcon(settings_icon(COLORS['text_bright']))
         self.update_theme_icon(ThemeManager.instance().current_theme())
-        # 标题和文件名
-        if hasattr(self, '_title_lbl'):
-            self._title_lbl.setStyleSheet(
-                f"font-size:16px;font-weight:600;color:{COLORS['text_bright']};padding:0 8px;")
-        if hasattr(self, 'lbl_filename'):
-            self.lbl_filename.setStyleSheet(
-                f"color:{COLORS['text_dim']};font-size:12px;padding:0 8px;")
-        # 分隔线
-        for sep in getattr(self, '_seps', []):
-            sep.setStyleSheet(f"background:{COLORS['border']};max-width:1px;max-height:24px;")
-
+        self._title_lbl.setStyleSheet(
+            f"font-size:{scaled_px(16)}px;font-weight:600;color:{COLORS['text_bright']};")
+        self.lbl_filename.setStyleSheet(f"color:{COLORS['text_dim']};font-size:{scaled_px(13)}px;")
+        self.lbl_filename.ensurePolished()
+        self._update_filename_text()
 
     def set_worker_cancel_visible(self, visible):
         btn = self._action_buttons.get("CANCEL_TASK")
@@ -206,11 +185,16 @@ class TopToolbar(QWidget):
                 btn.setEnabled(enabled)
 
     @staticmethod
-    def _history_button_style():
+    def _icon_button_style(utility=False):
+        background = COLORS['bg_light'] if utility else 'transparent'
+        edge = COLORS['border'] if utility else 'transparent'
+        text = COLORS['text_bright'] if utility else COLORS['text']
         return (
-            f"QToolButton{{background:transparent;color:{COLORS['text']};border:none;"
-            f"border-radius:4px;font-size:15px;}}"
-            f"QToolButton:hover{{background:{COLORS['bg_hover']};}}"
+            f"QToolButton{{background:{background};color:{text};"
+            f"border:1px solid {edge};border-radius:8px;padding:0;margin:0;}}"
+            f"QToolButton:hover{{background:{COLORS['bg_hover']};border-color:{COLORS['border_light']};}}"
+            f"QToolButton:pressed{{background:{COLORS['border']};}}"
+            f"QToolButton:focus{{border-color:{COLORS['accent']};}}"
             f"QToolButton:disabled{{background:transparent;color:{COLORS['btn_disabled_text']};}}"
         )
 
