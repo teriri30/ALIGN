@@ -737,7 +737,7 @@ class ModelImportDialog(QDialog):
 
 
 class ModelManagerDialog(QDialog):
-    def __init__(self, models, cur="", parent=None):
+    def __init__(self, models, cur="", parent=None, *, is_builtin=None, remove_model=None):
         super().__init__(parent)
         self.setWindowTitle("模型管理")
         # 高度随模型数量走：12 个内置模型在 420px 里放不全，最后一行会被
@@ -746,6 +746,9 @@ class ModelManagerDialog(QDialog):
         self.resize(500, 500)
         self._models = models or []
         self._current_path = cur or ""
+        self._is_builtin = is_builtin or (lambda _path: False)
+        self._remove_model = remove_model
+        self._registered_paths = {model.get("path") for model in self._models}
         self.selected_path = None
         self._build_ui()
 
@@ -758,7 +761,9 @@ class ModelManagerDialog(QDialog):
         for row_index, model in enumerate(self._models):
             name = model.get("name") or os.path.basename(model.get("path", ""))
             path = model.get("path", "")
-            item = QListWidgetItem(f"{name}  ({os.path.basename(path) if path else '未指定'})")
+            builtin_label = "  [内置]" if path and self._is_builtin(path) else ""
+            item = QListWidgetItem(f"{name}  ({os.path.basename(path) if path else '未指定'}){builtin_label}")
+            item.setToolTip(path)
             item.setData(Qt.UserRole, path)
             if path == self._current_path:
                 current_row = row_index
@@ -769,6 +774,9 @@ class ModelManagerDialog(QDialog):
         row = QHBoxLayout()
         btn_add = QPushButton("添加模型文件")
         btn_folder = QPushButton("导入模型文件夹")
+        self._remove_button = QPushButton("从列表移除")
+        self._remove_button.setToolTip("仅移除模型登记，保留磁盘上的权重文件")
+        self._remove_button.clicked.connect(self._remove_selected)
         self._accept_button = QPushButton("确定")
         btn_cancel = QPushButton("取消")
         btn_add.clicked.connect(self._add_model)
@@ -777,6 +785,8 @@ class ModelManagerDialog(QDialog):
         btn_cancel.clicked.connect(self.reject)
         row.addWidget(btn_add)
         row.addWidget(btn_folder)
+        if self._remove_model is not None:
+            row.addWidget(self._remove_button)
         row.addStretch()
         row.addWidget(self._accept_button)
         row.addWidget(btn_cancel)
@@ -836,7 +846,31 @@ class ModelManagerDialog(QDialog):
         self.accept()
 
     def _sync_accept_button(self):
-        self._accept_button.setEnabled(self.list_widget.currentItem() is not None)
+        item = self.list_widget.currentItem()
+        path = item.data(Qt.UserRole) if item is not None else ""
+        self._accept_button.setEnabled(bool(path))
+        self._remove_button.setEnabled(bool(
+            self._remove_model and path and path in self._registered_paths
+            and not self._is_builtin(path)
+        ))
+
+    def _remove_selected(self):
+        if not self._remove_button.isEnabled():
+            return
+        item = self.list_widget.currentItem()
+        path = item.data(Qt.UserRole)
+        if QMessageBox.question(
+            self, "移除模型", f"从模型库移除「{os.path.basename(path)}」？\n权重文件会保留。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if not self._remove_model(path):
+            QMessageBox.warning(self, "模型管理", "移除失败，请检查运行记录后重试。")
+            return
+        self._registered_paths.discard(path)
+        self.list_widget.takeItem(self.list_widget.row(item))
+        self._sync_accept_button()
 
 
 class SettingsDialog(QDialog):

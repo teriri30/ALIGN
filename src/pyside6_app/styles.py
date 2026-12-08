@@ -3,7 +3,8 @@
 styles.py — 主题系统（深色/浅色/随系统）
 """
 from enum import Enum
-from PySide6.QtCore import Qt, QObject, Signal
+from PySide6.QtCore import Qt, QObject, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 class ThemeMode(Enum):
     DARK = "dark"
@@ -71,12 +72,25 @@ class ThemeManager(QObject):
         elif mode == ThemeMode.LIGHT:
             self._current = "light"
         else:
-            try:
-                import darkdetect
-                self._current = "dark" if darkdetect.isDark() else "light"
-            except ImportError:
-                self._current = "light"
+            hints = QGuiApplication.styleHints() if QGuiApplication.instance() else None
+            scheme = hints.colorScheme() if hasattr(hints, "colorScheme") else Qt.ColorScheme.Unknown
+            if scheme == Qt.ColorScheme.Unknown:
+                try:
+                    import darkdetect
+                    scheme = Qt.ColorScheme.Dark if darkdetect.isDark() else Qt.ColorScheme.Light
+                except ImportError:
+                    scheme = Qt.ColorScheme.Light
+            self._current = "dark" if scheme == Qt.ColorScheme.Dark else "light"
         self.theme_changed.emit(self._current)
+
+    @Slot(Qt.ColorScheme)
+    def update_system_scheme(self, scheme):
+        if self._mode != ThemeMode.SYSTEM or scheme == Qt.ColorScheme.Unknown:
+            return
+        theme = "dark" if scheme == Qt.ColorScheme.Dark else "light"
+        if theme != self._current:
+            self._current = theme
+            self.theme_changed.emit(theme)
 
     def current_theme(self):
         return self._current
@@ -199,9 +213,8 @@ QListWidget {{ background: {_('bg_darkest')}; border: 1px solid {_('border')}; b
 QListWidget::item {{ padding: 8px 12px; border-radius: 4px; }}
 QListWidget::item:selected {{ background: {_('accent_bg')}; color: {_('text_accent')}; }}
 QDialog {{ background: {_('bg')}; }}
-/* DECISION-067：提示框固定用浅底深字——用户口径「白色的更显眼」，
-   深色主题下也保持这个对比，不跟主题走。 */
-QToolTip {{ background-color: #F7F7F7; color: #1B1B1B; border: 1px solid #C9C9C9; padding: 6px 8px; border-radius: 4px; }}
+/* DECISION-067：提示框的底色、文字和边框随当前主题一起切换。 */
+QToolTip {{ background-color: {_('bg_light')}; color: {_('text_bright')}; border: 1px solid {_('border_light')}; padding: 6px 8px; border-radius: 4px; }}
 QSplitter::handle {{ background: {_('border')}; }}
 QSplitter::handle:horizontal {{ width: 1px; }}
 QSplitter::handle:vertical {{ height: 1px; }}

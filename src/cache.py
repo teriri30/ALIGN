@@ -126,6 +126,11 @@ def _project_state_path(tif_path: str) -> str:
     return os.path.join(_cache_dir(tif_path), "project_state.json")
 
 
+def has_saved_project(tif_path: str) -> bool:
+    """Check for a saved session without reading or validating its artifacts."""
+    return os.path.isfile(_project_state_path(tif_path))
+
+
 def _image_cache_path(tif_path: str) -> str:
     return os.path.join(_cache_dir(tif_path), "image_bgr.npy")
 
@@ -871,6 +876,15 @@ def _build_project_state_payload(
         from provenance import file_sha256
         source_sha256 = file_sha256(tif_path)
 
+    model_name = getattr(state, "current_model_name", "")
+    model_path = getattr(state, "current_model_path", "")
+    model_sha256 = getattr(state, "model_sha256", "")
+    if not model_path and getattr(state, "inference_done", False):
+        # Unloading weights does not change the provenance of existing results.
+        model_name = getattr(state, "historical_model_name", "")
+        model_path = getattr(state, "historical_model_path", "")
+        model_sha256 = getattr(state, "historical_model_sha256", "")
+
     payload = {
         "schema": PROJECT_STATE_SCHEMA,
         "project_generation": int(getattr(state, "project_generation", 0) or 0),
@@ -895,9 +909,9 @@ def _build_project_state_payload(
         "forbidden_regions_confirmed": bool(
             getattr(state, "forbidden_regions_confirmed", False)
         ),
-        "current_model_name": str(getattr(state, "current_model_name", "") or ""),
-        "current_model_path": str(getattr(state, "current_model_path", "") or ""),
-        "model_sha256": str(getattr(state, "model_sha256", "") or ""),
+        "current_model_name": str(model_name or ""),
+        "current_model_path": str(model_path or ""),
+        "model_sha256": str(model_sha256 or ""),
         "inference_provenance": _jsonable(getattr(state, "inference_provenance", {}) or {}),
         "inference_runtime": _jsonable(getattr(state, "inference_runtime", {}) or {}),
         "inference_done": bool(getattr(state, "inference_done", False)),
