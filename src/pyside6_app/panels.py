@@ -51,7 +51,7 @@ class ExplicitPopupComboBox(QComboBox):
 
 TASK_DEFS = [
     {"id": "import_img", "label": "影像导入", "hint": "加载航拍正射影像 GeoTIFF 文件（必须含地理坐标）。", "color": "#6FA37F", "action": "导入"},
-    {"id": "draw_field", "label": "田块圈选", "hint": "在影像上圈选田块作业范围。", "color": "#5EAF6E", "action": "圈选", "secondary_action": "自动推导"},
+    {"id": "draw_field", "label": "田块圈选", "hint": "圈定本次作业范围；可手动圈选，也可自动推导边界。", "color": "#5EAF6E", "action": "圈选", "secondary_action": "自动推导边界"},
     {"id": "segment", "label": "作物识别", "hint": "使用训练好的模型识别作物种植带（像素级分割）。", "color": "#649C7E", "action": "运行"},
     {"id": "process", "label": "掩膜优化", "hint": "对识别掩膜去噪、聚合，提取清晰的种植带几何。", "color": "#648C82", "action": "处理"},
     {"id": "centerline_generate", "label": "生成作业线", "hint": "从识别出的种植带生成收割路线（作业线）。", "color": "#5EAF8A", "action": "生成"},
@@ -121,9 +121,7 @@ class TaskRow(QWidget):
         self._flash_timer = QTimer(self)
         self._flash_timer.setSingleShot(True)
         self._flash_timer.timeout.connect(self._clear_flash)
-        # 两行结构：第一行标题，第二行"状态 + 按钮"。
-        # 之前把按钮放到第三行，44 px 的行高装不下，按钮被卡片边界裁掉；
-        # 现在固定两行，行高由 sizeHint 决定，所有子控件都在布局里。
+        # 标题和「状态 + 操作」分行，额外操作由布局计入行高。
         self._badge = QLabel("")
         self._badge.setFixedSize(14, 14)
         self._badge.setVisible(False)   # replaced by the breathing status dot
@@ -164,16 +162,16 @@ class TaskRow(QWidget):
         self._delete_btn.setStyleSheet(self._secondary_button_style())
         self._delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.tid))
 
-        # DECISION-086：「自动推导边界」是田块圈选的并列入口，不替代人工圈选。
+        # DECISION-086：田块圈选保留手动与自动两种入口，完整文案独立成行，
+        # 状态与常规操作不受按钮宽度影响。
         self._secondary_btn = None
         secondary_text = task_def.get("secondary_action")
         if secondary_text:
             self._secondary_btn = SpringButton(secondary_text)
-            self._secondary_btn.setFixedSize(74, 28)
             self._secondary_btn.setToolTip(
                 "由已识别田面（作物 ∪ 田头）自动推导田块边界，不需要手动圈选"
             )
-            self._secondary_btn.setStyleSheet(self._secondary_button_style())
+            self._refresh_secondary_action()
             self._secondary_btn.clicked.connect(
                 lambda: self.secondary_action_clicked.emit(self.tid)
             )
@@ -197,8 +195,6 @@ class TaskRow(QWidget):
         action_row.setSpacing(6)
         action_row.addWidget(self._status, 1)
         action_row.addWidget(self._action_btn)
-        if self._secondary_btn is not None:
-            action_row.addWidget(self._secondary_btn)
         action_row.addWidget(self._delete_btn)
 
         outer = QVBoxLayout(self)
@@ -206,12 +202,28 @@ class TaskRow(QWidget):
         outer.setSpacing(6)
         outer.addLayout(title_row)
         outer.addLayout(action_row)
+        if self._secondary_btn is not None:
+            derive_row = QHBoxLayout()
+            derive_row.setContentsMargins(0, 0, 0, 0)
+            derive_row.setSpacing(6)
+            derive_row.addWidget(self._secondary_btn)
+            derive_row.addStretch(1)
+            outer.addLayout(derive_row)
         outer.addWidget(self._progress)
         # 行高由布局实际 sizeHint 决定：进度条显示/隐藏时高度会变，
         # 写死一个数值就会出现"进度条压住按钮"或"按钮被裁"。
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         self._sync_row_height()
         self._update_badge()
+
+    def _refresh_secondary_action(self):
+        button = self._secondary_btn
+        if button is None:
+            return
+        button.setStyleSheet(self._secondary_button_style())
+        button.ensurePolished()
+        width = button.fontMetrics().horizontalAdvance(button.text()) + 28
+        button.setFixedSize(max(148, width), 32)
 
     def _sync_row_height(self):
         """按当前子控件（含进度条）的实际高度重算行高。"""
@@ -371,6 +383,8 @@ class TaskRow(QWidget):
             f"color:{COLORS.get('text_dim', '#8B909A')};}}"
         )
         self._delete_btn.setStyleSheet(self._secondary_button_style())
+        self._refresh_secondary_action()
+        self._sync_row_height()
         self._update_badge()
         self.setStyleSheet(f"#taskRow{{background:transparent;opacity:{opacity};}}")
 
@@ -547,8 +561,10 @@ class StepCard(QWidget):
         if expanded:
             self._content.setVisible(True)
             self._content.setMaximumHeight(content_h)
-            self.setMinimumHeight(collapsed + content_h)
-            self.setMaximumHeight(collapsed + content_h)
+            # DECISION-066：展开时给表头和内容之间的间距留足空间。
+            expanded_height = collapsed + self.layout().spacing() + content_h
+            self.setMinimumHeight(expanded_height)
+            self.setMaximumHeight(expanded_height)
         else:
             self._content.setMaximumHeight(0)
             self._content.setVisible(False)
@@ -567,7 +583,7 @@ class StepCard(QWidget):
         """
         collapsed = self._collapsed_height()
         content_h = self._content_height()
-        target_h = collapsed + content_h
+        target_h = collapsed + self.layout().spacing() + content_h
         group = self._expand_group
         group.stop()
         for anim in list(group.animationAt(i) for i in range(group.animationCount())):
