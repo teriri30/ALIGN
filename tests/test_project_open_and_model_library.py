@@ -110,3 +110,36 @@ def test_project_open_prompt_returns_clicked_choice(window, label, choice):
 
     QTimer.singleShot(0, click_choice)
     assert window._ask_open_saved_project("field.tif") == choice
+
+
+@pytest.mark.parametrize('failure', ['disk', 'rejected', 'snapshot'])
+def test_failed_checkpoint_blocks_switch_until_success(window, monkeypatch, tmp_path, failure):
+    # DECISION-090 / DECISION-025. An idle queue does not imply a durable save.
+    import cache
+    source = tmp_path / 'previous.tif'
+    source.write_bytes(b'source')
+    path = str(source)
+    window.state.tif_path = window._tif_path = path
+    monkeypatch.setattr(cache, 'CACHE_ROOT', str(tmp_path / 'cache'))
+    started = []
+    monkeypatch.setattr(window, '_start_background_worker', lambda *a: started.append(True))
+
+    def fail(*args, **kwargs):
+        if failure == 'rejected':
+            return False
+        raise OSError('disk full')
+
+    with monkeypatch.context() as m:
+        if failure == 'snapshot':
+            m.setattr(cache, '_build_project_state_payload', fail)
+            with pytest.raises(OSError):
+                cache.request_project_state_save(path, window.state)
+        else:
+            m.setattr(cache, '_write_project_state_payload', fail)
+            cache.request_project_state_save(path, window.state)
+        assert cache.wait_for_project_state_saves(path)
+        window._load_tif_path(str(tmp_path / 'next.tif'))
+        assert started == []
+    assert cache.save_project_state(path, window.state, stage='manual_save')
+    window._load_tif_path(str(tmp_path / 'next.tif'))
+    assert started == [True]

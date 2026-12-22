@@ -1052,30 +1052,54 @@ def _write_project_state_payload(tif_path: str, payload: Dict[str, Any]) -> bool
 
 
 # DECISION-081：写入被拒绝或抛异常时必须让调用方看到失败，不能静默丢数据。
+# DECISION-090: queue drain and a successful checkpoint are separate conditions.
+_FAILED_CHECKPOINTS = {}
+
+
+def _checkpoint_result(path, revision, ok):
+    key = os.path.normcase(os.path.abspath(path))
+    with _STATE_SAVE_QUEUE_LOCK:
+        if revision >= _FAILED_CHECKPOINTS.get(key, -1):
+            if ok:
+                _FAILED_CHECKPOINTS.pop(key, None)
+            else:
+                _FAILED_CHECKPOINTS[key] = revision
+
+
+def project_save_failed(path):
+    with _STATE_SAVE_QUEUE_LOCK:
+        return os.path.normcase(os.path.abspath(path)) in _FAILED_CHECKPOINTS
+
+
 def save_project_state(tif_path: str, state, stage: str = "", commit_callback=None) -> bool:
     """Serialize the latest state and its independent operation history."""
     if not tif_path or state is None:
         return False
     state_lock = getattr(state, "state_lock", None)
     save_revision = _next_save_revision()
-    with state_lock if state_lock is not None else nullcontext():
-        payload = _build_project_state_payload(
-            tif_path, state, stage, save_revision=save_revision
-        )
-        history = _capture_project_history(
-            tif_path, state, save_revision=save_revision
-        )
-    if commit_callback is not None and not bool(commit_callback()):
-        return False
-    with _project_lock(tif_path):
+    saved = False
+    try:
+        with state_lock if state_lock is not None else nullcontext():
+            payload = _build_project_state_payload(
+                tif_path, state, stage, save_revision=save_revision
+            )
+            history = _capture_project_history(
+                tif_path, state, save_revision=save_revision
+            )
         if commit_callback is not None and not bool(commit_callback()):
             return False
-        history_written = _write_project_history(tif_path, history)
-        if commit_callback is not None and not bool(commit_callback()):
-            return False
-        state_written = _write_project_state_payload(tif_path, payload)
-        # DECISION-025：历史与最近状态必须同一次保存成对落盘；任一被拒绝都算失败。
-        return bool(history_written and state_written)
+        with _project_lock(tif_path):
+            if commit_callback is not None and not bool(commit_callback()):
+                return False
+            history_written = _write_project_history(tif_path, history)
+            if commit_callback is not None and not bool(commit_callback()):
+                return False
+            state_written = _write_project_state_payload(tif_path, payload)
+            # DECISION-025：历史与最近状态必须同一次保存成对落盘；任一被拒绝都算失败。
+            saved = bool(history_written and state_written)
+            return saved
+    finally:
+        _checkpoint_result(tif_path, save_revision, saved)
 
 
 def request_project_state_save(
@@ -1090,13 +1114,17 @@ def request_project_state_save(
     key = os.path.abspath(tif_path)
     state_lock = getattr(state, "state_lock", None)
     save_revision = _next_save_revision()
-    with state_lock if state_lock is not None else nullcontext():
-        payload = _build_project_state_payload(
-            tif_path, state, stage, save_revision=save_revision
-        )
-        history = _capture_project_history(
-            tif_path, state, save_revision=save_revision
-        )
+    try:
+        with state_lock if state_lock is not None else nullcontext():
+            payload = _build_project_state_payload(
+                tif_path, state, stage, save_revision=save_revision
+            )
+            history = _capture_project_history(
+                tif_path, state, save_revision=save_revision
+            )
+    except Exception:
+        _checkpoint_result(tif_path, save_revision, False)
+        raise
     with _STATE_SAVE_QUEUE_LOCK:
         _PENDING_STATE_SAVES[key] = (
             tif_path,
@@ -1127,7 +1155,9 @@ def request_project_state_save(
                 with _project_lock(path):
                     history_written = _write_project_history(path, current_history)
                     state_written = _write_project_state_payload(path, current_payload)
+                _checkpoint_result(path, current_payload['save_revision'], history_written and state_written)
             except Exception as exc:
+                _checkpoint_result(path, current_payload['save_revision'], False)
                 if error_callback is not None:
                     try:
                         error_callback(current_stage, exc)

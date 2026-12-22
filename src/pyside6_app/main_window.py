@@ -2003,10 +2003,14 @@ class MainWindow(QMainWindow):
                     timer.stop()
                     persist()
             try:
-                from cache import wait_for_project_state_saves
+                from cache import project_save_failed, wait_for_project_state_saves
                 if not wait_for_project_state_saves(current_path, timeout=5.0):
                     self.lbl_status.setText("当前项目仍在保存，请稍后重试")
                     self.log_panel.warn("当前项目保存尚未完成，未打开新影像。")
+                    return
+                if project_save_failed(current_path):
+                    self.lbl_status.setText("当前项目未保存，已停止切换")
+                    self.log_panel.error("请检查磁盘空间和写入权限，使用「文件 → 保存项目」成功后再打开影像。")
                     return
             except Exception as exc:
                 self.lbl_status.setText("当前项目保存失败，未打开新影像")
@@ -2029,7 +2033,7 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("打开影像")
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         dialog.setText(f"{os.path.basename(path)} 有上次的处理记录。")
-        dialog.setInformativeText("重新处理会清除这张影像的处理结果和操作历史，保留人工标注。")
+        dialog.setInformativeText("重新处理将删除原始预测掩膜、处理结果、规划结果和操作历史，无法撤销。保留原始影像、人工标注和已导出成果。")
         restore = dialog.addButton("恢复上次内容", QMessageBox.ButtonRole.AcceptRole)
         fresh = dialog.addButton("重新处理", QMessageBox.ButtonRole.DestructiveRole)
         cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
