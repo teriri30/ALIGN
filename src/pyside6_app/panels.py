@@ -489,7 +489,8 @@ class StepCard(QWidget):
         # 内容区与 Section 本体的 maximumHeight 并行动画。
         self._content = QWidget()
         self._content.setAttribute(Qt.WA_StyledBackground, True)
-        self._content.setStyleSheet("background:transparent;")
+        self._content.setObjectName("stepCardContent")
+        self._content.setStyleSheet("#stepCardContent{background:transparent;}")
         self._content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         cl = QVBoxLayout(self._content); cl.setContentsMargins(12, 8, 4, 6); cl.setSpacing(8)
         for row in rows: cl.addWidget(row)
@@ -1012,7 +1013,7 @@ class TaskPanel(QWidget):
         self._build_ui()
 
     def _build_ui(self):
-        self.setStyleSheet(f"background:{COLORS['bg']};")
+        self.setStyleSheet(f"TaskPanel{{background:{COLORS['bg']};}}")
         lo = QVBoxLayout(self); lo.setContentsMargins(8, 10, 8, 10); lo.setSpacing(6)
         self._title = QLabel("任务清单")
         self._title.setFont(ui_font(12, QFont.Weight.DemiBold))
@@ -1027,7 +1028,8 @@ class TaskPanel(QWidget):
         scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
         self._scroll = scroll
         body = QWidget(); bl = QVBoxLayout(body); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(10)
-        body.setStyleSheet("background:transparent;")
+        body.setObjectName("taskPanelBody")
+        body.setStyleSheet("#taskPanelBody{background:transparent;}")
         for idx, group in enumerate(STEP_GROUPS, start=1):
             rows = []
             optional_rows = []
@@ -1067,7 +1069,11 @@ class TaskPanel(QWidget):
                     )
                     rows.append(self.mask_diagnostic_btn)
                 if tid == "segment":
-                    self.model_combo = QComboBox(); self.model_combo.currentTextChanged.connect(self.model_changed.emit)
+                    self.model_combo = QComboBox(); self.model_combo.currentIndexChanged.connect(
+                        lambda _index: self.model_changed.emit(
+                            str(self.model_combo.currentData() or self.model_combo.currentText())
+                        )
+                    )
                     self.model_combo.setMinimumHeight(30)
                     self.model_combo.setToolTip("选择 AI 识别模型，或从文件夹导入其他 .pt 权重")
                     self.model_combo.setStyleSheet(
@@ -1796,6 +1802,10 @@ class TaskPanel(QWidget):
             if path == current or name == current:
                 self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
         self.model_combo.addItem("导入模型文件夹...", "__IMPORT_MODEL_FOLDER__")
+        self.model_combo.addItem("模型管理...", "__MANAGE_MODELS__")
+        self.model_combo.setCurrentIndex(
+            max(0, self.model_combo.findData(current)) if current else 0
+        )
         self.model_combo.blockSignals(False)
 
     def set_model_loading(self, loading):
@@ -1826,7 +1836,7 @@ class TaskPanel(QWidget):
             if idx >= 0: self.model_combo.setCurrentIndex(idx)
 
     def refresh_theme(self):
-        self.setStyleSheet(f"background:{COLORS['bg']};")
+        self.setStyleSheet(f"TaskPanel{{background:{COLORS['bg']};}}")
         self._title.setStyleSheet(f"font-size:{scaled_px(17)}px;font-weight:600;color:{COLORS['text_bright']};")
         combo_style = (
             f"QComboBox{{background:{COLORS['bg_light']};color:{COLORS['text']};"

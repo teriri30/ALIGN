@@ -57,6 +57,7 @@ from pyside6_app.styles import (
     COLORS, ThemeManager, ThemeMode, THEMES, build_stylesheet,
     FONT_FAMILIES, FONT_POINT_SIZE, set_ui_scale, ui_scale,
 )
+from pyside6_app.ui_tooltips import install_hover_tips
 from pyside6_app.task_state import TASK_ORDER, TASK_LABELS, derive_task_statuses, rollback_summary, build_task_guidance
 from workflow import WorkflowUpdater, AnimationEngine
 from xingguang_export import XINGGUANG_MAX_POINTS, XINGGUANG_WAYPOINT_MODE
@@ -109,6 +110,9 @@ class MainWindow(QMainWindow):
         self.resize(1600, 1000); self.setMinimumSize(1024, 680)
         self._theme_mgr = ThemeManager.instance()
         self._theme_mgr.theme_changed.connect(self._on_theme_changed)
+        hints = QGuiApplication.styleHints()
+        if hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(self._theme_mgr.update_system_scheme, Qt.ConnectionType.UniqueConnection)
         self.apply_stylesheet()
         self.cfg = Config(); self.cfg.load()
         # 界面缩放要在中央面板构建之前生效，面板字体/内联样式才会按倍率创建。
@@ -233,6 +237,7 @@ class MainWindow(QMainWindow):
         self.task_panel.set_mask_strength(self._mask_processing_strength)
         self.task_panel.set_turn_strategy(self.state.turn_strategy)
         self._connect_signals()
+        self._hover_tips = install_hover_tips(self)
         # DECISION-025: save_undo() is called immediately before a logical UI
         # mutation.  A short single-shot delay checkpoints the completed state
         # and its new immutable history entry without serialising masks on the
@@ -268,6 +273,9 @@ class MainWindow(QMainWindow):
         self._active_centerline_token = None
         self._active_plan_token = None
         self._active_cache_restore_token = None
+        self._worker_thread_finished_callbacks = []
+        self._pending_loaded_tif_result = None
+        self._preserve_loaded_tif_request = False
         self._active_plan_generation = None
         self._close_after_worker_cancel = False
         self._close_cancel_started_at = 0.0
@@ -797,6 +805,9 @@ class MainWindow(QMainWindow):
         # 生成号 +1：任何还在飞的异步结果都会被 generation_matches 挡掉。
         reset_project_state(self.state)
         self.state.safe_update(**identity)
+        self._project_cache_disabled_for_load = bool(
+            getattr(self, "_preserve_loaded_tif_request", False)
+        )
 
         # 人工标注的读盘缓存也要失效：否则“连标注一起删”之后，
         # 画布还会按内存里的旧 payload 把线画回来。
@@ -1116,6 +1127,7 @@ class MainWindow(QMainWindow):
                     f"任务正在运行：{busy_message or '当前已有耗时任务正在执行，请等待完成后再操作。'}"
                 )
             return False
+        self._worker_thread_finished_callbacks = []
         self._worker_thread = QThread(self)
         self._worker = worker
         self._task_cancel_requested = False
@@ -1240,6 +1252,11 @@ class MainWindow(QMainWindow):
         # 线程自己的。此槽由 thread.finished 触发，线程已结束，排队删除安全。
         if finished_thread is not None:
             finished_thread.deleteLater()
+        callbacks, self._worker_thread_finished_callbacks = (
+            self._worker_thread_finished_callbacks, []
+        )
+        for callback in callbacks:
+            QTimer.singleShot(0, callback)
 
     def _warn_close_cancel_still_running(self):
         if (
@@ -1308,6 +1325,8 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_worker_error(self, msg):
+        self._preserve_loaded_tif_request = False
+        self._pending_loaded_tif_result = None
         if getattr(self, '_task_cancel_requested', False):
             if self._worker_thread:
                 self._worker_thread.quit()
@@ -1448,7 +1467,7 @@ class MainWindow(QMainWindow):
 
     def _persist_centerline_selection(self):
         tif_path = self._tif_path or getattr(self.state, "tif_path", "")
-        if not tif_path:
+        if not tif_path or getattr(self, "_project_cache_disabled_for_load", False):
             return
         try:
             from cache import request_project_state_save
@@ -1948,14 +1967,9 @@ class MainWindow(QMainWindow):
         return False
 
     def _auto_start(self):
-        data_models = self._builtin_model_dir()
-
-        self._model_list = self._builtin_model_list(data_models)
-        if self._model_list:
-            names = [m.get("name", os.path.basename(m.get("path", ""))) for m in self._model_list]
-            self.top_toolbar.populate_models(names)
-            self.task_panel.populate_models(names)
-            self._log.info(f"loaded {len(self._model_list)} built-in models")
+        models = self._refresh_builtin_models()
+        if models:
+            self._log.info(f"loaded {len(models)} registered models")
 
         if self._tif_path:
             return
@@ -1978,20 +1992,56 @@ class MainWindow(QMainWindow):
         path = os.fspath(path)
         if not os.path.isabs(path):
             path = os.path.abspath(path)
-        self._invalidate_active_inference_runner()
-        # Clear the previous image's transform immediately. A CRS-less image
-        # must never inherit geographic coordinates from the prior project.
-        self.geo.clear()
-        self._tif_source_identity = {}
+        current_path = self._tif_path or getattr(self.state, "tif_path", "")
+        if current_path:
+            for timer_name, persist in (
+                ("_history_checkpoint_timer", self._persist_completed_history_checkpoint),
+                ("_centerline_persist_timer", self._persist_centerline_selection),
+            ):
+                timer = getattr(self, timer_name, None)
+                if timer is not None and timer.isActive():
+                    timer.stop()
+                    persist()
+            try:
+                from cache import wait_for_project_state_saves
+                if not wait_for_project_state_saves(current_path, timeout=5.0):
+                    self.lbl_status.setText("当前项目仍在保存，请稍后重试")
+                    self.log_panel.warn("当前项目保存尚未完成，未打开新影像。")
+                    return
+            except Exception as exc:
+                self.lbl_status.setText("当前项目保存失败，未打开新影像")
+                self.log_panel.error(f"无法安全打开影像：{exc}")
+                return
         worker = TifLoadWorker(path)
         worker.finished.connect(self._on_tif_load_done)
+        self._preserve_loaded_tif_request = True
         self.lbl_status.setText("正在加载影像...")
         self.top_toolbar.set_progress(5, "影像加载中...")
         self.progress_bar.show()
         self.progress_bar.setValue(5)
         if not self._start_background_worker(worker, "影像加载已开始，请稍候..."):
+            self._preserve_loaded_tif_request = False
             self.progress_bar.hide()
             self.top_toolbar.set_progress(0)
+
+    def _ask_open_saved_project(self, path):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("打开影像")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"{os.path.basename(path)} 有上次的处理记录。")
+        dialog.setInformativeText("重新处理会清除这张影像的处理结果和操作历史，保留人工标注。")
+        restore = dialog.addButton("恢复上次内容", QMessageBox.ButtonRole.AcceptRole)
+        fresh = dialog.addButton("重新处理", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        cancel.setText("取消")
+        dialog.setDefaultButton(restore)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() is restore:
+            return "restore"
+        if dialog.clickedButton() is fresh:
+            return "fresh"
+        return "cancel"
 
     @Slot(dict)
     def _on_tif_load_done(self, result):
@@ -2001,10 +2051,24 @@ class MainWindow(QMainWindow):
             result.get("status") == "cancelled"
             or getattr(self, "_task_cancel_requested", False)
         ):
+            self._preserve_loaded_tif_request = False
+            return
+        self._pending_loaded_tif_result = dict(result)
+        self._finish_loaded_tif_after_worker()
+
+    def _finish_loaded_tif_after_worker(self):
+        result = self._pending_loaded_tif_result
+        if not result:
+            return
+        self._pending_loaded_tif_result = None
+        if self._task_cancel_requested:
+            self._preserve_loaded_tif_request = False
             return
         try:
             # Keep the full source identity in visible logs and cache state;
             # the basename is reserved for compact window labels only.
+            import cache
+
             path = os.fspath(result["path"])
             if not os.path.isabs(path):
                 path = os.path.abspath(path)
@@ -2016,6 +2080,41 @@ class MainWindow(QMainWindow):
             out_h = int(result["display_h"])
             out_w = int(result["display_w"])
             downsample = int(result["downsample"])
+            choice = self._ask_open_saved_project(path) if cache.has_saved_project(path) else None
+            if choice == "cancel":
+                self._preserve_loaded_tif_request = False
+                self.lbl_status.setText("已取消打开影像")
+                return
+            restarting_current = choice == "fresh" and self._tif_path == path
+            for timer_name, persist in (
+                ("_history_checkpoint_timer", self._persist_completed_history_checkpoint),
+                ("_centerline_persist_timer", self._persist_centerline_selection),
+            ):
+                timer = getattr(self, timer_name, None)
+                if timer is not None and timer.isActive():
+                    timer.stop()
+                    if not restarting_current and choice == "fresh":
+                        persist()
+                    elif self._tif_path == path and choice != "fresh":
+                        persist()
+            if choice == "restore" and not cache.wait_for_project_state_saves(path, timeout=5.0):
+                self._preserve_loaded_tif_request = False
+                self.lbl_status.setText("上次保存尚未完成，请稍后重试")
+                self.log_panel.warn("上次项目仍在保存，已取消本次恢复。")
+                return
+            if choice == "fresh":
+                cache.cancel_pending_project_saves(path)
+                if not cache.wait_for_project_state_saves(path, timeout=5.0):
+                    self.lbl_status.setText("上次保存尚未完成，请稍后重试")
+                    self.log_panel.warn("项目仍在保存，已取消本次重新处理。")
+                    return
+                report = cache.clear_project_cache(path)
+                if report["failed"]:
+                    self.lbl_status.setText("部分旧处理结果清除失败")
+                    self.log_panel.error("以下缓存删除失败：" + "、".join(report["failed"]))
+                    return
+            self._invalidate_active_inference_runner()
+            self._reset_project_memory_to_image()
             transformer = result.get("transformer")
             self.geo.clear()
             if transformer is not None and result.get("transform") is not None:
@@ -2044,15 +2143,9 @@ class MainWindow(QMainWindow):
                     f"{result.get('geo_error') or 'missing CRS'}"
                 )
             self._log.info(f"read image: 3 bands, {out_w}x{out_h}")
-            reset_project_state(self.state)
-            self._pipeline_result = None
-            self._stale_path_preview = None
-            self._clear_machine_route_preview()
-            self._service_points_visible = False
             self._tif_rgb = rgb
             self._tif_path = path
-            from cache import source_identity
-            self._tif_source_identity = source_identity(path)
+            self._tif_source_identity = cache.source_identity(path)
             self.state.safe_update(
                 tif_path=path,
                 source_img_h=full_h,
@@ -2103,23 +2196,40 @@ class MainWindow(QMainWindow):
             self._journal.info(f"影像加载: {log_path}")
             self.task_panel.set_task_status("import_img", "done")
             self.task_panel.set_task_action("import_img", "重选")
+            self.task_panel.clear_centerline_selection()
+            self._sync_drawing_mode()
+            self._clear_display_overlay_layers()
+            self._draw_reference_lines_overlay()
+            self._refresh_service_points_panel()
+            self._sync_display_layer_availability()
             self._sync_task_statuses()
-            self._queue_cache_restore_after_current_worker(path)
+            self.top_toolbar.refresh_actions(self.state)
+            self._project_cache_disabled_for_load = False
+            self._preserve_loaded_tif_request = False
+            if choice == "restore":
+                self._queue_cache_restore_after_current_worker(path)
+            elif choice == "fresh":
+                self.log_panel.info("已清除上次处理结果和操作历史，人工标注已保留。")
+                self.lbl_status.setText(f"已打开 {basename}，可重新处理")
         finally:
             self.progress_bar.hide()
+            self.top_toolbar.set_worker_cancel_visible(False)
             self.top_toolbar.set_progress(0)
-            if self._worker_thread:
-                self._worker_thread.quit()
+            self._preserve_loaded_tif_request = False
 
     def _queue_cache_restore_after_current_worker(self, path):
         """Start cache restore after the current load worker has fully released the worker slot."""
+        generation = self.state.project_generation
+
+        def restore():
+            if self._tif_path == path and self.state.project_generation == generation:
+                self._start_cache_restore(path)
+
         thread = self._worker_thread
         if thread and thread.isRunning():
-            thread.finished.connect(
-                lambda p=path: QTimer.singleShot(0, lambda: self._start_cache_restore(p))
-            )
+            self._worker_thread_finished_callbacks.append(restore)
             return
-        QTimer.singleShot(0, lambda p=path: self._start_cache_restore(p))
+        QTimer.singleShot(0, restore)
 
     def _start_cache_restore(self, path):
         token = make_task_token(self.state, "cache_restore")
@@ -2200,7 +2310,7 @@ class MainWindow(QMainWindow):
     def _persist_completed_history_checkpoint(self):
         """Persist latest state plus ordered operation history off the UI thread."""
         tif_path = self._tif_path or getattr(self.state, "tif_path", "")
-        if not tif_path:
+        if not tif_path or getattr(self, "_project_cache_disabled_for_load", False):
             return
         try:
             from cache import request_project_state_save
@@ -2252,6 +2362,7 @@ class MainWindow(QMainWindow):
             path = payload.get("path")
             saved = payload.get("saved") or {}
             if not saved:
+                self.log_panel.warn("上次处理记录无法通过影像或缓存校验，已打开影像供重新处理。")
                 return
             processed_cache_valid = bool(payload.get("processed_cache_valid"))
             raw_mask = payload.get("raw_mask")
@@ -2640,11 +2751,14 @@ class MainWindow(QMainWindow):
         clean = []
         seen = set()
         for item in items if isinstance(items, list) else []:
-            path = item.get("path", "") if isinstance(item, dict) else str(item or "")
+            path = item.get("path", "") if isinstance(item, dict) else item
+            name = item.get("name", "") if isinstance(item, dict) else ""
+            if not isinstance(path, str):
+                continue
             if not path or path in seen or not os.path.isfile(path):
                 continue
             seen.add(path)
-            clean.append({"name": item.get("name") or self._model_display_name({"path": path}), "path": path})
+            clean.append({"name": name or self._model_display_name({"path": path}), "path": path})
         return clean
 
     def _persist_custom_models(self):
@@ -2661,6 +2775,10 @@ class MainWindow(QMainWindow):
         save_json_atomic(self.cfg.config_path(), config_snapshot)
 
     def _on_model_combo_changed(self, model_path_or_name):
+        if model_path_or_name in ("__MANAGE_MODELS__", "模型管理..."):
+            self._restore_model_selector()
+            self._on_model_manager()
+            return
         if model_path_or_name == "__IMPORT_MODEL_FOLDER__" or model_path_or_name == "导入模型文件夹...":
             self._on_import_model_folder()
             return
@@ -2730,12 +2848,64 @@ class MainWindow(QMainWindow):
         if getattr(self, "_model_load_in_progress", False) or self._has_background_worker():
             self.log_panel.warn(f"有任务在运行 · 等它结束再切换模型")
             return
-        models = self._model_list or self._refresh_builtin_models()
+        models = self._refresh_builtin_models()
         cur = getattr(self.state, 'current_model_path', None)
-        dlg = ModelManagerDialog(models, cur or "", self)
+        dlg = ModelManagerDialog(
+            models, cur or "", self,
+            is_builtin=self._is_builtin_model_for_management,
+            remove_model=self._remove_custom_model,
+        )
         if dlg.exec() == QDialog.Accepted and dlg.selected_path:
             self._merge_model_list([{"name": self._model_display_name({"path": dlg.selected_path}), "path": dlg.selected_path}])
             self._on_load_model_at(dlg.selected_path)
+
+    @staticmethod
+    def _model_path_key(path):
+        return os.path.normcase(os.path.realpath(path)) if isinstance(path, str) and path else ""
+
+    def _is_builtin_model_for_management(self, path):
+        key = self._model_path_key(path)
+        return self._is_trusted_builtin_model_path(path) or any(
+            self._model_path_key(model["path"]) == key for model in self._builtin_model_list()
+        )
+
+    def _remove_custom_model(self, path):
+        if not path or self._has_background_worker() or self._model_load_in_progress:
+            return False
+        if self._is_builtin_model_for_management(path):
+            return False
+        key = self._model_path_key(path)
+        config = self.cfg.snapshot()
+        models = config.setdefault("models", {})
+        custom = models.get("custom", [])
+        if not isinstance(custom, list):
+            return False
+        remaining = [
+            item for item in custom
+            if self._model_path_key(item.get("path", "") if isinstance(item, dict) else item) != key
+        ]
+        if len(remaining) == len(custom):
+            return False
+        models["custom"] = remaining
+        try:
+            save_json_atomic(self.cfg.config_path(), config)
+        except OSError as exc:
+            self.log_panel.error(f"模型移除失败：{exc}")
+            return False
+        self.cfg.replace(config)
+        if self._model_path_key(self.state.current_model_path) == key:
+            if self.state.inference_done and not self.state.historical_model_path:
+                self.state.historical_model_name = self.state.current_model_name
+                self.state.historical_model_path = self.state.current_model_path
+                self.state.historical_model_sha256 = self.state.model_sha256
+            self.model_engine.unload()
+            self.state.safe_update(current_model_path="", current_model_name="", model_sha256="")
+            self._sync_cache_model_identity()
+            self.top_toolbar.set_model_name("")
+        self._refresh_builtin_models()
+        self._sync_task_statuses()
+        self.log_panel.success(f"已从模型库移除：{os.path.basename(path)}")
+        return True
 
     def _on_load_model_at(self, path):
         """DECISION-006: trust-check, then load weights outside the GUI thread.

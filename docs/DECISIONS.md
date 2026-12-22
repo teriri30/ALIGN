@@ -1418,3 +1418,9 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
   2. `build-release.yml` 的 Frozen bundle self-test 先 `Remove-Item Env:PROJ_DATA`、`Env:PROJ_LIB` 再执行，确保自检只用包内数据。
 - **影响**：发行包在无外部 PROJ 环境的机器上也能解析 EPSG；CI 若再出现包内库里版本错配，会在构建阶段直接红，而不是等用户报错。
 - **代码锚点**：`packaging/align.spec`、`.github/workflows/build-release.yml`。
+
+## DECISION-090：悬浮提示、打开项目的恢复选择与模型管理
+
+- DECISION-067 的悬浮提示延迟和去重机制保留。底色、文字和边框使用当前主题配色，卡片的局部背景样式只作用于卡片自身，避免覆盖提示框。
+- 打开有 `project_state.json` 的影像时，用户可以恢复、重新处理或取消。恢复仍按 DECISION-002 校验来源与各阶段产物。重新处理复用项目清理范围，移除该影像的分析缓存与操作历史，保留源影像、人工标注和已导出的研究产物。
+- 作物识别下拉列表提供模型管理入口。内置模型禁止移除，外部模型可从登记列表移除，磁盘上的权重及其历史溯源保留。移除当前模型时卸载权重，后续推理需重新选择模型或使用默认模型。

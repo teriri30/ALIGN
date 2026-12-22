@@ -15,6 +15,49 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from pyside6_app.dialogs import HarvesterParamsDialog, SettingsDialog
 
+def test_field_boundary_tooltip_uses_readable_colors_in_both_themes():
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QPushButton, QToolTip
+
+    from pyside6_app.main_window import MainWindow
+    from pyside6_app.styles import ThemeManager, ThemeMode
+
+    app = _app()
+    manager = ThemeManager.instance()
+    previous = manager.current_mode()
+    window = MainWindow()
+    window.show()
+    try:
+        button = next(
+            child for child in window.task_panel.findChildren(QPushButton)
+            if child.toolTip().startswith("由已识别田面")
+        )
+        for theme, background, foreground in (
+            (ThemeMode.DARK, "#141B26", "#F8FAFC"),
+            (ThemeMode.LIGHT, "#FFFFFF", "#0F172A"),
+        ):
+            manager.set_mode(theme)
+            app.processEvents()
+            window._hover_tips._target = button
+            assert manager.colors()["bg_light"].lower() == background.lower()
+            assert f"background-color: {background.lower()}" in window.styleSheet().lower()
+            assert f"color: {foreground.lower()}" in window.styleSheet().lower()
+            assert window._hover_tips._target is button
+            tip_styles = [
+                rule for rule in window.styleSheet().splitlines()
+                if rule.lstrip().startswith("QToolTip {")
+            ]
+            assert len(tip_styles) == 1
+            assert f"background-color: {background.lower()}" in tip_styles[0].lower()
+            assert f"color: {foreground.lower()}" in tip_styles[0].lower()
+            QToolTip.hideText()
+    finally:
+        QToolTip.hideText()
+        window.close()
+        manager.set_mode(previous)
+
+
 SETTINGS_FIELDS = (
     "spin_conf",
     "spin_iou",
