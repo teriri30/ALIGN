@@ -20,6 +20,7 @@ SCIENTIFIC_CODE_PATHS = [
     "src/legacy_route_coverage.py",
     "src/footprint_planner.py",
     "src/path_planner.py",
+    "src/line_refinement.py",
     "src/provenance.py",
     "src/config.py",
     "src/cache.py",

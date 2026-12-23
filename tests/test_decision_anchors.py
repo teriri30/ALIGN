@@ -5,6 +5,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 DECISION_ANCHORS = {
+    "DECISION-091": (
+        "docs/DECISIONS.md",
+        "src/line_refinement.py",
+        "src/path_planner.py",
+        "tests/test_line_refinement.py",
+    ),
     "DECISION-001": (
         "docs/DECISIONS.md",
         "src/pyside6_app/main_window.py",

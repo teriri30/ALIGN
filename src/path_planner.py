@@ -50,7 +50,7 @@ from machine_path_format import (
 from xingguang_export import XINGGUANG_WAYPOINT_MODE, prepare_xingguang_route, straight_waypoint_indices
 
 
-PATH_PLANNING_VERSION = "footprint-path-v37"
+PATH_PLANNING_VERSION = "footprint-path-v38"
 
 
 def _adjacent_snake_order_work_lines(
@@ -7736,6 +7736,25 @@ def _prepare_work_line_layout(
         layout["uniform_zone_line_count"] = len(uniform_zone_lines)
         if uniform_zone_lines:
             work_lines = uniform_zone_lines + list(work_lines)
+    # DECISION-091: single-image adjustment before selection and footprint checks.
+    # Confirmed/manual geometry never passes through this automatic generator.
+    if (
+        mode == "band_centerline_with_footprint_validation"
+        and len(regular_work_lines) >= 3
+        and isinstance(detected_mask, np.ndarray)
+        and detected_mask.shape == processed_mask.shape[:2]
+        and getattr(state, "tif_path", None)
+        and not layout.get("fallback")
+    ):
+        from line_refinement import refine_from_image
+
+        regular_work_lines, refinement = refine_from_image(
+            regular_work_lines, uniform_zone_lines, detected_mask,
+            meters_per_pixel(processed_mask, geo, state), main_angle, state,
+            _centerline_simplification_settings(cfg)["hard_max_points"],
+        )
+        layout["single_image_refinement"] = refinement
+        work_lines = uniform_zone_lines + regular_work_lines
     excluded_bands = cfg.get("_excluded_wide_bands")
     if excluded_bands:
         layout["excluded_wide_bands"] = excluded_bands
