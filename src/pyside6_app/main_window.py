@@ -1398,6 +1398,18 @@ class MainWindow(QMainWindow):
             or (result.get("layout") or {}).get("centerline_catalog")
             or {}
         )
+        # DECISION-092. A review warning never changes selection or export.
+        review = result.get("row_review") or {}
+        gaps = review.get("gaps") or []
+        if gaps:
+            self.log_panel.warn(
+                f"发现 {len(gaps)} 段连续掩膜附近未见作业线，请核对漏线、截短或非作业区")
+            for gap in gaps[:5]:
+                x, y = gap["xy"]
+                self.log_panel.warn(
+                    f"待复核 {gap['length_m']:.1f} 米，掩膜局部像素 ({x:.0f}, {y:.0f})")
+        elif result.get("review_error"):
+            self.log_panel.warn("未完成行带复核：" + result["review_error"])
         if not catalog.get("items"):
             self.task_panel.clear_centerline_selection()
             self.task_panel.set_task_status(
@@ -1411,7 +1423,11 @@ class MainWindow(QMainWindow):
                 )
             for reason in layout.get("centerline_hard_reasons") or []:
                 self.log_panel.warn(str(reason))
-            self.log_panel.warn("当前没有可供选择的有效中心线")
+            reason = layout.get("reason")
+            if reason == "ambiguous_planting_region_classification":
+                self.log_panel.warn("种植模式不明确，请查看宽带粘连处，分区圈选后重新识别")
+            else:
+                self.log_panel.warn("未生成作业线，请对照原始掩膜检查行带断裂和过短区域")
             self._clear_task_token_if_current("centerline", payload)
             return
         selected_ids = list(
@@ -1454,7 +1470,7 @@ class MainWindow(QMainWindow):
         if strip is not None:
             strip.set_step("第 5 步 · 生成作业线")
             strip.set_phase("已生成", "ready")
-            strip.set_hint("下一步：勾选需要的作业线")
+            strip.set_hint(f"请先复核 {len(gaps)} 处疑似缺线，详见日志" if gaps else "下一步：勾选需要的作业线")
             strip.set_metrics({"作业线": f"{len(catalog.get('items'))} 条"})
         geometry = dict((result.get("layout") or {}).get("field_boundary_geometry") or {})
         if geometry.get("repaired"):
@@ -13780,7 +13796,7 @@ class MainWindow(QMainWindow):
         st.auto_path_geo = geo_points
         st.auto_path_planned = True
         st.auto_path_valid = False
-        st.auto_path_desc = "路线已手动编辑，作物掩膜几何覆盖率与碾压率需重新规划后评估"
+        st.auto_path_desc = "路线已手动编辑，请重新规划以更新掩膜覆盖和履带与冠层掩膜交叠参考值"
         st.path_validation = {
             "valid": False,
             "route_geometry_source": "manual_control_edit",
@@ -14000,7 +14016,7 @@ class MainWindow(QMainWindow):
         st.auto_path_valid = bool(validation.get("valid") is True)
         st.path_validation = dict(validation)
         st.auto_path_desc = (
-            ("手绘路线几何验证通过，缺少作物掩膜，未评估覆盖率和碾压率"
+            ("手绘路线几何验证通过，缺少作物掩膜，未评估掩膜覆盖和履带与冠层掩膜交叠"
              if geometry_only else "人工路线已按当前掩膜、农机、田界和禁行区完成几何验证")
             if st.auto_path_valid
             else "人工路线存在需要处理的硬错误（禁行区冲突/曲率不足；田界越界仅提醒）"

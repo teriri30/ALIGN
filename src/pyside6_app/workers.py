@@ -1360,6 +1360,23 @@ class CenterlineCatalogWorker(QObject):
             if self._is_cancelled():
                 self.finished.emit({"task_token": self.token, "status": "cancelled"})
                 return
+            # DECISION-092: advisory evidence stays outside the catalog.
+            raw = getattr(self.state, "inference_original_mask", None)
+            if raw is not None and raw.shape == processed_mask.shape:
+                try:
+                    from row_review import review
+                    h, w = raw.shape
+                    scale = self.geo.meters_per_pixel(
+                        w/2 + (getattr(self.state, "mask_offset_x", 0) or 0),
+                        h/2 + (getattr(self.state, "mask_offset_y", 0) or 0))
+                    catalog = prepared.get("catalog") or prepared["layout"]["centerline_catalog"]
+                    prepared["row_review"] = review(
+                        raw, scale, self.mask_result["main_angle"], catalog["items"])
+                except Exception as exc:
+                    prepared["review_error"] = str(exc)
+            if self._is_cancelled():
+                self.finished.emit({"task_token": self.token, "status": "cancelled"})
+                return
             self.progress.emit(100, "全部中心线生成完成")
             self.finished.emit({
                 "task_token": self.token,

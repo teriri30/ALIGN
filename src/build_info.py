@@ -21,6 +21,7 @@ SCIENTIFIC_CODE_PATHS = [
     "src/footprint_planner.py",
     "src/path_planner.py",
     "src/line_refinement.py",
+    "src/row_review.py",
     "src/provenance.py",
     "src/config.py",
     "src/cache.py",

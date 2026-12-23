@@ -352,19 +352,19 @@ def _numeric_metrics(values: Mapping[str, Any]) -> Dict[str, float]:
 
 
 def _raw_mask_result(raw_mask: np.ndarray, processed_result: Mapping[str, Any]) -> Dict[str, Any]:
-    """Raw-mask baseline reuses detected geometry but removes regularized area changes."""
-    result = dict(processed_result)
+    """DECISION-092: mask evidence only. Do not inherit final geometry."""
+    result = {}
     raw = (np.asarray(raw_mask) > 0).astype(np.uint8) * 255
     result["processed_mask"] = raw
     result["headland_mask"] = np.zeros_like(raw)
     result["uncertain_residual_mask"] = np.zeros_like(raw)
     result["planning_support_mask"] = raw
-    diagnostics = dict(result.get("diagnostics") or {})
+    diagnostics = dict.fromkeys(("area_ratio", "precision_to_raw", "recall_to_raw"), float(bool(raw.any())))
     diagnostics.update({
         "experiment_baseline": "raw_mask_geometry",
         "raw_area_px": int(np.count_nonzero(raw)),
         "processed_area_px": int(np.count_nonzero(raw)),
-        "iou_to_raw": 1.0,
+        "iou_to_raw": float(bool(raw.any())),
     })
     result["diagnostics"] = diagnostics
     return result
@@ -376,7 +376,7 @@ def _intermediate_mask_result(
     *,
     raw_mask: np.ndarray,
 ) -> Dict[str, Any]:
-    result = dict(processed_result)
+    result = {}
     regularized = processed_result.get("regularized_body_mask")
     residual = processed_result.get("body_residual_mask")
     if not isinstance(regularized, np.ndarray):
@@ -519,6 +519,18 @@ class PaperExperimentRunner:
                     )
                 result = mask_results[case_id]
                 metrics = _numeric_metrics(result.get("diagnostics") or {})
+                # DECISION-092. Fixed direction and scale for all four masks.
+                # Re-extract only observed runs, never inherit production lines.
+                if callable(getattr(self.geo, "meters_per_pixel", None)) and "main_angle" in full_result:
+                    from row_review import traces
+                    h, w = self.raw_mask.shape
+                    mpp = self.geo.meters_per_pixel(
+                        w/2 + (getattr(self.state, "mask_offset_x", 0) or 0),
+                        h/2 + (getattr(self.state, "mask_offset_y", 0) or 0))
+                    if mpp is not None and .001 <= mpp <= .05 and max(w, h) < 32767 and np.hypot(w, h)*mpp <= 600:
+                        runs = traces(result["processed_mask"], mpp, full_result["main_angle"])
+                        metrics["observed_strip_segments"] = len(runs)
+                        metrics["observed_strip_length_m"] = sum((len(t)-1)*.5 for t in runs)
                 metrics.update(segmentation_metrics(result["processed_mask"], self.ground_truth_mask))
                 metrics["runtime_seconds"] = float(time.perf_counter() - case_started)
                 records.append({
