@@ -12,7 +12,7 @@ try:  # shapely >= 2.0
 except ImportError:  # pragma: no cover - shapely 1.8 fallback
     from shapely.validation import make_valid as shapely_make_valid
 
-MASK_REGULARIZATION_VERSION = 23  # DECISION-009: bilateral row continuity
+MASK_REGULARIZATION_VERSION = 24  # DECISION-030: recovered transverse profiles
 
 FIELD_BOUNDARY_GEOMETRY_VERSION = "field-boundary-geometry-v1"
 # A self-intersecting field outline is repaired only when the discarded parts
@@ -2321,6 +2321,59 @@ def bridge_internal_support_gaps(
     return result
 
 
+def _recovered_profiles(foreground, runs, mpp, start, end, cfg):
+    """DECISION-030: resolve two observed tracks beyond the neck detector's range."""
+    if not cfg.get("adhesion_split_enabled", True):
+        return runs, []
+    step = max(1, round(0.12 / mpp))
+    samples = range(start, end - step, step)
+    if len(samples) < 20:
+        return runs, []
+    lower = max(2.6, float(cfg.get("adhesion_split_max_width_m", 2.6)))
+    min_width = max(0.8, float(cfg.get("adhesion_split_min_half_m", 0.45)))
+    max_width = min(1.45, float(cfg.get("adhesion_split_max_child_m", 1.5)))
+    result, audit = [], []
+    for low, high in runs:
+        result.append((low, high))
+        if not lower < (high - low) * mpp <= 4.25:
+            continue
+        # A drifting seam may disappear in the global transverse projection.
+        # Vote using intact sections only, then require simultaneous observations.
+        observations = []
+        for x in samples:
+            section = foreground[low:high, x:x + step].mean(axis=1) > 0.5
+            for left, right in _runs(section):
+                if min_width <= (right - left) * mpp <= max_width:
+                    observations.append(((left + right) / 2, left, right, x))
+        tracks = []
+        while observations:
+            points = np.asarray(observations)
+            bins = np.bincount(points[:, 0].astype(int), minlength=high - low)
+            peak = np.argmax(smooth_1d(bins.astype(float), 0.10 / mpp))
+            near = np.abs(points[:, 0] - peak) * mpp <= 0.35
+            if not near.any():
+                break
+            track = points[near]
+            observations = points[~near].tolist()
+            if len(track) >= 0.65 * len(samples) and np.ptp(track[:, 3]) >= 0.85 * (end - start):
+                tracks.append(track)
+        if len(tracks) != 2:
+            continue
+        first, second = sorted(tracks, key=lambda group: np.median(group[:, 0]))
+        _, i, j = np.intersect1d(first[:, 3], second[:, 3], return_indices=True)
+        separated = (second[j, 1] - first[i, 2]) * mpp >= 0.08
+        ratio = float(separated.sum() / len(samples))
+        a, b = map(round, np.median(first[:, 1:3], axis=0))
+        c, d = map(round, np.median(second[:, 1:3], axis=0))
+        if ratio < 0.55 or (c - b) * mpp < 0.08 or max(a, high - low - d) * mpp > 0.65:
+            continue
+        pair = [(low + a, low + b), (low + c, low + d)]
+        result[-1:] = pair
+        audit.append(dict(original_px=[low, high], profiles_px=pair, joint_ratio=ratio))
+    return result, audit
+
+
+
 def _continuous_row_span(foreground, runs, mpp, start, end):
     """DECISION-009: recover both tails only along one continuous row lattice."""
     if len(runs) < 6 or min(start, foreground.shape[1] - end) * mpp < 3:
@@ -3173,6 +3226,12 @@ def regularize_crop_mask(
         cfg,
         foreground=foreground,
     )
+
+    if recovered:
+        runs, evidence = _recovered_profiles(
+            foreground, runs, work_mpp, body_start, body_end, cfg,
+        )
+        body_diagnostics["recovered_profiles"] = evidence
 
     # Gate each profile run by its *run edges*, not by the midpoint of the
     # neighbouring centres.  A broad uniform block next to a normal four-row

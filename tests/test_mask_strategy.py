@@ -503,3 +503,33 @@ def test_adhesion_width_profile_reads_half_width_envelope():
     assert width_profile.shape == (60,)
     assert width_profile[0] == 0.0
     assert abs(float(width_profile.max()) - 10.0) <= 1.0
+
+
+def test_recovered_profile_requires_two_persistent_separated_tracks():
+    """DECISION-030: no forced split for a uniform block or a brief seam."""
+    from row_geometry import _recovered_profiles
+
+    for scale in (50, 100):
+        field = np.ones((3 * scale, 12 * scale), bool)
+        runs = [(0, len(field))]
+
+        def recover(**cfg):
+            return _recovered_profiles(field, runs, 1 / scale, 0, field.shape[1], cfg)
+
+        assert recover() == (runs, [])
+        gap = slice(round(1.25 * scale), round(1.75 * scale))
+        field[gap, :3 * scale] = False
+        assert recover() == (runs, [])
+        field[gap, :] = False
+        original = field.copy()
+        assert recover(adhesion_split_enabled=False) == (runs, [])
+        pair, audit = recover()
+        assert pair == [(0, gap.start), (gap.stop, len(field))]
+        assert audit[0]["joint_ratio"] == 1
+        assert np.array_equal(original, field)
+        field[gap, 5 * scale:7 * scale] = True
+        assert len(recover()[0]) == 2
+        field[:] = False
+        field[:scale, :6 * scale] = True
+        field[-scale:, 6 * scale:] = True
+        assert recover() == (runs, [])

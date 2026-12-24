@@ -324,8 +324,8 @@ def test_cache_restore_rejects_mask_before_run_edge_gate_version(tmp_path, monke
     from row_geometry import MASK_REGULARIZATION_VERSION
     from state import AppState
 
-    # 版本哨兵：升 MASK_REGULARIZATION_VERSION 时同步此处（v23 = DECISION-009 双端连续性复核）
-    assert MASK_REGULARIZATION_VERSION == 23
+    # 版本哨兵：升 MASK_REGULARIZATION_VERSION 时同步此处（v24 = DECISION-030 双端恢复后分带）
+    assert MASK_REGULARIZATION_VERSION == 24
     monkeypatch.setattr(cache, "CACHE_ROOT", str(tmp_path / "cache"))
     source = tmp_path / "field.tif"
     source.write_bytes(b"geotiff-source")
