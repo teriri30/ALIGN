@@ -72,3 +72,29 @@ def test_body_interval_trims_both_cross_row_terminal_regions():
     assert start >= 20
     assert end <= 150
     assert diagnostics["terminal_guard"]["candidate_run_count"] >= 2
+
+
+def test_longitudinal_valleys_recover_both_dense_tails_only():
+    """DECISION-009: distinguish a continuous lattice from transverse cover."""
+    from row_geometry import _continuous_row_span
+
+    for mpp in (0.01, 0.02, 0.05):
+        scale = round(1 / mpp)
+        runs = [(i * scale, (i + 1) * scale) for i in range(8)]
+        mask = np.zeros((8 * scale, 30 * scale), dtype=bool)
+        for lo, hi in runs:
+            mask[lo + scale // 10:hi - scale // 10, 2 * scale:28 * scale] = True
+        core = (8 * scale, 22 * scale)
+
+        def span():
+            return _continuous_row_span(mask, runs, mpp, *core)
+
+        left, right = span()
+        assert abs(left * mpp - 2) < 0.4
+        assert abs(right * mpp - 28) < 0.4
+        mask[:, :8 * scale] = True
+        assert span() == core  # one-sided evidence only
+        mask[:, 22 * scale:] = True
+        assert span() == core
+        mask[:, :] = False
+        assert span() == core

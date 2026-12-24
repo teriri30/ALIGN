@@ -12,7 +12,7 @@ try:  # shapely >= 2.0
 except ImportError:  # pragma: no cover - shapely 1.8 fallback
     from shapely.validation import make_valid as shapely_make_valid
 
-MASK_REGULARIZATION_VERSION = 22  # v22: centerline_recenter 默认关闭（DECISION-074）
+MASK_REGULARIZATION_VERSION = 23  # DECISION-009: bilateral row continuity
 
 FIELD_BOUNDARY_GEOMETRY_VERSION = "field-boundary-geometry-v1"
 # A self-intersecting field outline is repaired only when the discarded parts
@@ -2321,6 +2321,33 @@ def bridge_internal_support_gaps(
     return result
 
 
+def _continuous_row_span(foreground, runs, mpp, start, end):
+    """DECISION-009: recover both tails only along one continuous row lattice."""
+    if len(runs) < 6 or min(start, foreground.shape[1] - end) * mpp < 3:
+        return start, end
+    centers = np.mean(runs, axis=1).astype(int)
+    margin = max(1, round(0.07 / mpp))
+    origin = max(0, centers[0] - margin)
+    strip = foreground[origin:centers[-1] + margin + 1]
+    density = cv2.blur(strip.astype(np.float32), (max(1, round(0.45 / mpp)), margin))
+    centers -= origin
+    votes = np.zeros(foreground.shape[1], dtype=np.float32)
+    count = 0
+    for left, right in zip(centers, centers[1:]):
+        if not 0.38 <= (right - left) * mpp <= 1.70 or right - left <= 2 * margin:
+            continue
+        weaker = np.minimum(density[left], density[right])
+        valley = density[left + margin:right - margin].min(axis=0)
+        votes += (weaker >= 0.60) & (valley <= 0.50) & (weaker - valley >= 0.35)
+        count += 1
+    if count >= 5:
+        support = cv2.blur(votes[None, :] / count, (max(1, round(0.5 / mpp)), 1))[0]
+        for lo, hi in _runs(support >= 0.60):
+            if min(start - lo, hi - end) * mpp >= 3:
+                return int(lo), int(hi)
+    return start, end
+
+
 def estimate_body_interval(
     foreground: np.ndarray,
     runs: List[Tuple[int, int]],
@@ -3122,6 +3149,19 @@ def regularize_crop_mask(
             )
             body_diagnostics.update(refined_body_diagnostics)
 
+    # Use the original core for width estimation, even when the ends are dense.
+    recovered = False
+    if "terminal_guard" in body_diagnostics:
+        lo, hi = _continuous_row_span(foreground, runs, work_mpp, body_start, body_end)
+        if (lo, hi) != (body_start, body_end):
+            recovered = True
+            body_diagnostics.update(
+                initial_body_px=[int(body_start), int(body_end)],
+                body_start_work_px=lo, body_end_work_px=hi,
+                body_length_m=(hi - lo) * work_mpp,
+            )
+            body_start, body_end = lo, hi
+
     # ── DECISION-030：粘连带瓶颈切割——仅将疑似合并 run 在瓶颈处一分为二，
     # 未触发 run 与正常案例逐位保留（零改动）──
     runs, adhesion_report = _split_adhesion_runs(
@@ -3201,6 +3241,11 @@ def regularize_crop_mask(
             )
             if local_y.size < 2:
                 continue
+            if recovered and np.any(np.diff(local_y) > 2):
+                groups = np.split(local_y, np.flatnonzero(np.diff(local_y) > 2) + 1)
+                local_y = max(groups, key=len)
+                if local_y.size < 2:
+                    continue
             center_offset, observed_width = _cross_section_center_and_width(local_y)
             center_observed[index] = gate_start + center_offset
             width_observed[index] = observed_width
