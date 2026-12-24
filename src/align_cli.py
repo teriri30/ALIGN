@@ -321,7 +321,7 @@ class Ctx:
                 inputs["model_sha256"] = recorded_model_sha
             else:
                 raise ProvenanceError("缺少模型指纹")
-            inputs["inference_config"] = build_inference_config(self.cfg)
+            inputs["inference_config"] = build_inference_config(self.cfg, model_sha=inputs["model_sha256"])
             inputs["preprocessing_config"] = self.cfg.section("raster_preprocessing")
             if str(inference.get("algorithm_version", "")) != INFERENCE_PIPELINE_VERSION:
                 raise ProvenanceError("识别算法版本已变化")

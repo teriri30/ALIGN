@@ -8041,6 +8041,7 @@ class MainWindow(QMainWindow):
             "inference_config": build_inference_config(
                 self.cfg,
                 getattr(self, "model_engine", None),
+                model_sha=model_sha256,
             ),
             "preprocessing_config": self.cfg.section("raster_preprocessing"),
         })

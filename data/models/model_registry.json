@@ -520,6 +520,23 @@
         "requires_manual_confirmation": false,
         "reason": "旧版基线权重已复制到内置模型目录并完成 SHA-256 登记，用于与强增强版对照"
       }
+    },
+    {
+      "name": "Mask2Former_M8_e061.pt",
+      "sha256": "8a55170807735aa3631f9b65b37766e66b2d99860f5c63dcf8f287078deb052a",
+      "display_name": "Mask2Former M8（第61轮 · CUDA）",
+      "framework": "torchscript",
+      "architecture": "mask2former-swin-tiny",
+      "task": "instance_segmentation",
+      "metadata_status": "incomplete",
+      "training_dataset_version": null,
+      "training_preprocessing": null,
+      "class_mapping": null,
+      "compatibility": {
+        "requires_manual_confirmation": true,
+        "reason": "M8 e061, CUDA, 8-bit RGB. Training dataset version not recorded."
+      },
+      "source_sha256": "783ac1416aba88b6f7478583fa4290cd391561906d0e727ee4e165b021453fd9"
     }
   ]
 }

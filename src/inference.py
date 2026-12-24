@@ -148,8 +148,11 @@ def resolve_inference_runtime(cfg=None) -> dict:
     }
 
 
-def build_inference_config(cfg=None, engine=None, batch_size=None) -> dict:
+def build_inference_config(cfg=None, engine=None, batch_size=None, model_sha=None) -> dict:
     """Build the exact execution settings bound into inference provenance."""
+    from m8_union import M8, SHA, SETTINGS
+    if model_sha == SHA or (model_sha is None and isinstance(getattr(engine, "_model", None), M8)):
+        return dict(SETTINGS)
     runtime = None
     if engine is not None:
         runtime_getter = getattr(engine, "runtime_config", None)
@@ -425,12 +428,17 @@ class ModelEngine:
             self.log.error(f"模型文件不存在: {model_path}")
             return False
         try:
-            from ultralytics import YOLO
+            from m8_union import M8, NAME
             self.log.info(f"正在加载模型: {model_path}")
-            self._model = YOLO(model_path)
+            if os.path.basename(model_path).lower() == NAME.lower():
+                self._model = M8(model_path)
+            else:
+                from ultralytics import YOLO
+                self._model = YOLO(model_path)
             self._model_path = model_path
             self._loaded = True
-            self._runtime_config = resolve_inference_runtime()
+            self._runtime_config = (dict(device="cuda:0", precision="fp32")
+                                    if isinstance(self._model, M8) else resolve_inference_runtime())
             self.log.info(
                 "推理运行时: "
                 f"device={self._runtime_config['device']}, "
@@ -1413,7 +1421,23 @@ class InferenceRunner:
                         36_000_000,
                     )
                 )
-                if max_crop_pixels > 0 and crop_pixels > max_crop_pixels:
+                # DECISION-093: pin the M8 grid to the original GeoTIFF, even for small crops.
+                from m8_union import M8, tiled
+                m8 = getattr(self.engine, "_model", None)
+                use_m8 = isinstance(m8, M8)
+                if use_m8:
+                    def report(pct):
+                        if not self._is_active():
+                            return False
+                        self._update(inference_progress=.04+.84*pct,
+                                     status_message=f"Mask2Former M8 识别中 {pct:.0%}")
+                        return self._is_active()
+
+                    crop_mask_src, preprocessing = tiled(
+                        src, (display_h, display_w), (x0_d, y0_d, x1_d, y1_d), m8, report)
+                    crop_img_shape = crop_mask_src.shape
+                    local_mask_pts = pts_display - [x0_d, y0_d]
+                elif max_crop_pixels > 0 and crop_pixels > max_crop_pixels:
                     self.log.warning(
                         f"原始裁剪区域过大 ({crop_w}x{crop_h}, {crop_pixels / 1_000_000:.1f}MP)，"
                         "改用原始分辨率流式切片推理，避免整体下采样导致掩膜变粗"
@@ -1500,7 +1524,7 @@ class InferenceRunner:
                 f"原始分辨率田块裁剪尺寸: {crop_img_shape[1]}x{crop_img_shape[0]}, "
                 f"display_scale=({scale_x:.9f},{scale_y:.9f})"
             )
-            if crop_pixels <= max_crop_pixels or max_crop_pixels <= 0:
+            if not use_m8 and (crop_pixels <= max_crop_pixels or max_crop_pixels <= 0):
                 def progress_cb(pct: float):
                     self._update(
                         inference_progress=0.04 + pct * 0.84,
@@ -1525,7 +1549,7 @@ class InferenceRunner:
             if crop_mask_src is not None:
                 self._update(inference_progress=0.92, status_message="正在裁剪田块范围...")
                 clipped = cv2.bitwise_and(crop_mask_src, crop_mask_src, mask=crop_field_mask)
-                if np.count_nonzero(clipped) > 0:
+                if use_m8 or np.count_nonzero(clipped) > 0:
                     crop_mask_src = clipped
             if crop_mask_src is None or np.count_nonzero(crop_mask_src) == 0:
                 self._update(status_message="推理失败：掩膜为空", inference_running=False)
@@ -1535,7 +1559,7 @@ class InferenceRunner:
                 mask = crop_mask_src
             else:
                 mask = cv2.resize(crop_mask_src, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
-            if crop_pixels <= max_crop_pixels or max_crop_pixels <= 0:
+            if not use_m8 and (crop_pixels <= max_crop_pixels or max_crop_pixels <= 0):
                 preprocessing["primary_outside_validity_pixels"] = int(np.count_nonzero(mask[~output_valid]))
                 mask[~output_valid] = 0
             if not np.any(mask):

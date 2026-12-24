@@ -66,7 +66,12 @@ def test_model_registry_marks_unknown_training_metadata_explicitly():
     assert registry["schema"] == 2
     for model in registry["models"]:
         assert model["task"] == "instance_segmentation"
-        assert model["framework"] == "ultralytics"
+        if model["name"] == "Mask2Former_M8_e061.pt":
+            from m8_union import SHA
+            assert model["framework"] == "torchscript" and model["sha256"] == SHA
+            assert len(model["source_sha256"]) == 64
+        else:
+            assert model["framework"] == "ultralytics"
         assert model["metadata_status"] in {"complete", "incomplete"}
         if model["metadata_status"] == "incomplete":
             assert model["compatibility"]["requires_manual_confirmation"] is True

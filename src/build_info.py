@@ -14,6 +14,7 @@ from version import APP_VERSION
 SCIENTIFIC_CODE_PATHS = [
     "src/geo.py",
     "src/inference.py",
+    "src/m8_union.py",
     "src/raster_preprocessing.py",
     "src/mask_processor.py",
     "src/row_geometry.py",

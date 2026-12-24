@@ -839,7 +839,7 @@ class CacheRestoreWorker(QObject):
                         )
                 else:
                     raise ProvenanceError("inference model file is missing")
-                current_inputs["inference_config"] = build_inference_config(cfg)
+                current_inputs["inference_config"] = build_inference_config(cfg, model_sha=current_inputs["model_sha256"])
                 current_inputs["preprocessing_config"] = cfg.section("raster_preprocessing")
                 if str(inference_record.get("algorithm_version", "")) != INFERENCE_PIPELINE_VERSION:
                     raise ProvenanceError("inference algorithm version changed")
