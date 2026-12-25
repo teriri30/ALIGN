@@ -168,13 +168,27 @@ def main(argv: list[str]) -> int:
         except RuntimeError as exc:
             if "already_exists" not in str(exc):
                 raise
-            print("release 已存在，改为更新", flush=True)
+            print("release 已存在，先删除同名旧资产再更新", flush=True)
             release = api("GET", f"{API}/repos/{repo}/releases/tags/{tag}", token)
+            incoming = {os.path.basename(path) for path in assets}
+            existing = api(
+                "GET",
+                f"{API}/repos/{repo}/releases/{release['id']}/assets?per_page=100",
+                token,
+            )
+            for asset in existing if isinstance(existing, list) else []:
+                if asset.get("name") in incoming:
+                    api("DELETE", f"{API}/repos/{repo}/releases/assets/{asset['id']}", token)
+                    print(f"deleted stale asset {asset.get('name')}", flush=True)
             release = api(
                 "PATCH",
                 f"{API}/repos/{repo}/releases/{release['id']}",
                 token,
-                {"name": payload["name"], "body": body},
+                {
+                    "name": payload["name"],
+                    "body": body,
+                    "target_commitish": payload["target_commitish"],
+                },
             )
 
         upload_url = release["upload_url"]
