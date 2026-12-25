@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QApplication
 
 
 def test_builtin_test_image_resolves_to_existing_geotiff():
-    from builtin_test_assets import builtin_assets_status, builtin_test_image
+    from builtin_test_assets import builtin_assets_status, builtin_test_image, builtin_test_models
 
     path = builtin_test_image()
     if not path:
@@ -17,14 +17,18 @@ def test_builtin_test_image_resolves_to_existing_geotiff():
     # 开发机上是完整 result.tif；安装包/CI 上是随包样例 field_sample.tif
     # （DECISION-054）。两者都算合格的内置测试影像。
     assert os.path.basename(path) in {"result.tif", "field_sample.tif"}
-    assert builtin_assets_status() == "available"
+    # 登记在册的权重并非全部随普通 git 分发（M8 权重 >100 MB 不入库），
+    # 干净检出时缺该权重就是 partial；配齐才是 available。
+    registered = builtin_test_models(existing_only=False)
+    all_present = all(os.path.isfile(model["path"]) for model in registered)
+    assert builtin_assets_status() == ("available" if all_present else "partial")
 
 
 def test_builtin_test_models_include_all_registered_trained_best_weights():
     from builtin_test_assets import builtin_test_models
 
     models = builtin_test_models()
-    assert [model["name"] for model in models] == [
+    expected_base = [
         "YOLO11m-seg（内置对比）",
         "YOLO11s-seg（内置对比）",
         "YOLOv8s-seg（内置对比）",
@@ -40,9 +44,13 @@ def test_builtin_test_models_include_all_registered_trained_best_weights():
         "YOLO11s-seg（返青期50m｜旧版基线）",
         "YOLO11s-seg（分蘖期12m｜旧版基线）",
         "YOLO11s-seg（分蘖期30m｜旧版基线）",
-        "Mask2Former M8（第61轮 · CUDA）",
     ]
-    assert len(models) == 16
+    # M8 权重 190 MB 不入普通 git（GitHub 单文件上限 100 MB），本地开发机/带权重的构建环境才有；
+    # 干净检出（如 GitHub Actions 的 tests 工作流）里没有该文件时它不应出现在内置列表。
+    m8_weight = Path(__file__).resolve().parents[1] / "data" / "models" / "Mask2Former_M8_e061.pt"
+    expected = expected_base + (["Mask2Former M8（第61轮 · CUDA）"] if m8_weight.is_file() else [])
+    assert [model["name"] for model in models] == expected
+    assert len(models) == len(expected)
     assert all(model["path"].endswith(".pt") for model in models)
     assert all(os.path.isfile(model["path"]) for model in models)
     assert all(len(model["sha256"]) == 64 for model in models)
@@ -73,7 +81,8 @@ def test_main_window_merges_trusted_builtin_comparison_models(monkeypatch):
     monkeypatch.setattr(window, "_model_registry", lambda model_dir=None: {})
 
     models = window._builtin_model_list()
-    assert len(models) == 16
+    m8_weight = Path(__file__).resolve().parents[1] / "data" / "models" / "Mask2Former_M8_e061.pt"
+    assert len(models) == (16 if m8_weight.is_file() else 15)
     assert all(model.get("trusted_builtin") for model in models)
     assert all(os.path.isfile(model["path"]) for model in models)
     assert window._is_trusted_builtin_model_path(models[0]["path"])
