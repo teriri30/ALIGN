@@ -472,9 +472,19 @@ def test_builtin_model_registry_matches_present_weight_files():
     assert registry["schema"] == 2
     registered_names = {item["name"] for item in registry["models"]}
     present_names = {path.name for path in model_dir.glob("*.pt")}
-    assert present_names == registered_names
+    # M8 权重 190 MB 超过 GitHub 普通单文件上限，按分片存 data/model_parts/（DECISION-093），
+    # 干净检出时 data/models 下没有它，由 scripts/restore_m8_weight.py 在构建前按登记哈希拼回。
+    parts_dir = model_dir.parent / "model_parts"
+    parts_backed = {
+        path.name.split(".part-", 1)[0] for path in parts_dir.glob("*.pt.part-*")
+    }
+    assert parts_backed and parts_backed <= registered_names
+    missing = {name for name in parts_backed if not (model_dir / name).is_file()}
+    assert present_names == registered_names - missing
     for item in registry["models"]:
         weight = model_dir / item["name"]
+        if item["name"] in parts_backed and not weight.is_file():
+            continue
         assert file_sha256(weight) == item["sha256"]
 
 
