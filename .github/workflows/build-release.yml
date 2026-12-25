@@ -51,6 +51,11 @@ jobs:
           $proj = & python -c "import rasterio, os; print(os.path.join(os.path.dirname(rasterio.__file__), 'proj_data'))"
           Add-Content -Path $env:GITHUB_ENV -Value "PROJ_DATA=$proj"
           Add-Content -Path $env:GITHUB_ENV -Value "PROJ_LIB=$proj"
+      - name: Restore M8 model weight from tracked parts
+        shell: pwsh
+        run: |
+          # DECISION-093：190 MB 权重以 <100 MB 分片入库（data/model_parts/），构建前按登记 SHA-256 拼接。
+          python scripts/restore_m8_weight.py
       - name: Static checks, compile and tests
         shell: pwsh
         run: |

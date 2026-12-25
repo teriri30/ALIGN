@@ -1447,3 +1447,5 @@ eUI\data\models\*.pt`，文件不存在 → `ProvenanceError`；
 ## DECISION-093：M8 合格实例并集与原图切片
 
 src/m8_union.py 和 src/inference.py 使用固定 SHA-256 的 M8 第61轮 TorchScript 权重。8 位 RGB 原图以左上角为基准，默认 5120 像素切片，投影坐标下跨度超过 18.5 米时按 17.408 米目标先取整显示像素再换回原图，最小 640 像素，步长为窗口的 60%，末片贴边。输入 640，输出 384，类别概率乘正掩膜平均概率后按六位小数判定 ≥0.25。先筛选再取并集，重叠切片同样取并集，排除无效像素。模型哈希和 m8_union_v2 参数绑定缓存。测试见 tests/test_m8_union.py。不得让后续低分实例擦除已接受的前景。
+
+权重文件 190 MB 超过 GitHub 普通单文件 100 MB 上限，因此以 <100 MB 分片随仓库分发（data/model_parts/Mask2Former_M8_e061.pt.part-*）；构建前由 scripts/restore_m8_weight.py 按 model_registry.json 登记的 SHA-256 拼接校验，哈希不符不留残件。见 tests/test_m8_union.py::test_restore_m8_weight_joins_tracked_parts_and_checks_sha。

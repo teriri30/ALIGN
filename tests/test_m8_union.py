@@ -1,6 +1,7 @@
 """DECISION-093: confidence rejection cannot erase another instance."""
 import numpy as np
 import pytest
+from pathlib import Path
 
 def test_union_order():
     from m8_union import merge
@@ -57,3 +58,27 @@ def test_resolution_and_runner(monkeypatch, tmp_path):
     assert state.inference_done, state.status_message
     assert state.mask_raw.shape == (25, 25)
     assert state.inference_provenance['inputs']['inference_config']['backend'] == 'm8_union_v2'
+
+
+def test_restore_m8_weight_joins_tracked_parts_and_checks_sha(tmp_path):
+    """DECISION-093: 权重分片入库，构建前按登记哈希拼接；哈希不符不留残件。"""
+    import hashlib
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from restore_m8_weight import NAME, restore
+
+    payload = bytes(range(256)) * 4096
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    halfway = len(payload) // 2
+    (parts / f"{NAME}.part-a").write_bytes(payload[:halfway])
+    (parts / f"{NAME}.part-b").write_bytes(payload[halfway:])
+    dest = tmp_path / "models" / NAME
+    sha = hashlib.sha256(payload).hexdigest()
+    assert restore(parts, dest, sha) == "restored"
+    assert dest.read_bytes() == payload
+    assert restore(parts, dest, sha) == "present"
+    with pytest.raises(ValueError):
+        restore(parts, tmp_path / "bad.pt", "0" * 64)
+    assert not (tmp_path / "bad.pt").exists()
+    assert not (tmp_path / "bad.pt.joining").exists()
